@@ -2282,7 +2282,8 @@ class RawSizePropertiesTest : public TitanDBTest {
     ASSERT_OK(db_impl_->TEST_StartGC(db_->DefaultColumnFamily()->GetID()));
   }
   uint64_t BackfillReads() {
-    return options_.statistics->getTickerCount(TITAN_BLOB_RAW_SIZE_BACKFILL_READS);
+    return options_.statistics->getTickerCount(
+        TITAN_BLOB_RAW_SIZE_BACKFILL_READS);
   }
   uint64_t BackfillReadFailures() {
     return options_.statistics->getTickerCount(
@@ -2400,7 +2401,7 @@ TEST_F(RawSizePropertiesTest, GCCacheHitEvictionAndWALRecovery) {
   ASSERT_EQ(0, reads_);  // GC supplied lengths; no reread at flush.
   ASSERT_EQ(0, BackfillReads());
   ASSERT_EQ(0, BackfillReadFailures());
-  Seed();                // Supply multiple eligible files for the next GC.
+  Seed();  // Supply multiple eligible files for the next GC.
   GC();
   GetBlobStorage().lock()->raw_size_cache()->cache->SetCapacity(0);
   const auto before = options_.rate_limiter->GetTotalBytesThrough(Env::IO_HIGH);
@@ -2773,8 +2774,8 @@ TEST_F(RawSizePropertiesTest, AddressMapSeekAndLegacyProperties) {
     bool blob = i % 3 == 0 && (i < 700 || i > 2100);
     for (int seq : {2, 1}) {
       InternalKey key(GenKey(i), seq, blob ? kTypeTitanBlobIndex : kTypeValue);
-      uint64_t raw_size = blob && i % 11 != 0 ? i * 10 + seq
-                                               : kUnknownBlobRawSize;
+      uint64_t raw_size =
+          blob && i % 11 != 0 ? i * 10 + seq : kUnknownBlobRawSize;
       std::string value = "inline";
       if (blob) {
         BlobIndex index;

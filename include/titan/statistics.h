@@ -94,7 +94,8 @@ const std::vector<std::pair<TickerType, std::string>> TitanTickersNameMap = {
     {TITAN_GC_FAILURE, "titandb.gc.failure"},
     {TITAN_GC_SUCCESS, "titandb.gc.success"},
     {TITAN_GC_TRIGGER_NEXT, "titandb.gc.trigger.next"},
-    {TITAN_BLOB_RAW_SIZE_BACKFILL_READS, "titandb.blob.raw.size.backfill.reads"},
+    {TITAN_BLOB_RAW_SIZE_BACKFILL_READS,
+     "titandb.blob.raw.size.backfill.reads"},
     {TITAN_BLOB_RAW_SIZE_BACKFILL_READ_FAILURES,
      "titandb.blob.raw.size.backfill.read.failures"},
 };
