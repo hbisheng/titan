@@ -11,7 +11,6 @@
 #include "monitoring/statistics_impl.h"
 #include "options/cf_options.h"
 #include "port/port.h"
-#include "raw_size_iterator.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/rate_limiter.h"
 #include "rocksdb/utilities/debug.h"
@@ -20,7 +19,6 @@
 #include "titan/db.h"
 #include "titan_fault_injection_test_env.h"
 #include "util/random.h"
-#include "util/vector_iterator.h"
 #include "utilities/fault_injection_fs.h"
 
 namespace rocksdb {
@@ -2321,9 +2319,10 @@ class RawSizePropertiesTest : public TitanDBTest {
     ASSERT_OK(reader->ReadTitanBlobRawSizes(ReadOptions(), &block));
     auto entries = DecodeBlobRawSizeBlock(
         block.data, reader->GetTableProperties()->num_entries);
-    ASSERT_TRUE(entries.bytes);
-    for (size_t i = 0; i < entries.bytes->size() / entries.entry_bytes; ++i) {
-      sizes->push_back(entries.RawSizeAt(i));
+    ASSERT_FALSE(entries.empty());
+    for (size_t i = 0; i < entries.size(); i += kRawSizeEntryBytes) {
+      sizes->push_back(
+          DecodeFixed32(entries.data() + i + 2 * sizeof(uint64_t)));
     }
   }
   std::vector<uint64_t> Sizes() {
@@ -2331,9 +2330,6 @@ class RawSizePropertiesTest : public TitanDBTest {
     EXPECT_OK(db_->GetPropertiesOfAllTables(&tables));
     std::vector<uint64_t> sizes;
     for (const auto& table : tables) {
-      const auto& props = table.second->user_collected_properties;
-      EXPECT_EQ(0, props.count(kBlobRawSizesProperty));
-      EXPECT_EQ(0, props.count(kZstdBlobRawSizesProperty));
       ReadSizes(table.first, &sizes);
     }
     std::sort(sizes.begin(), sizes.end());
@@ -2496,10 +2492,10 @@ TEST_F(RawSizePropertiesTest, RecoveryFlushKeepsUnknownSizes) {
   ASSERT_GT(after.size(), before.size());
   for (const auto& table : after) {
     if (before.count(table.first)) continue;
-    const auto& props = table.second->user_collected_properties;
     ASSERT_GT(table.second->num_entries, 0);
-    ASSERT_EQ(0, props.count(kBlobRawSizesProperty));
-    ASSERT_EQ(0, props.count(kZstdBlobRawSizesProperty));
+    std::vector<uint64_t> sizes;
+    ReadSizes(table.first, &sizes);
+    ASSERT_TRUE(sizes.empty());
   }
   ASSERT_EQ(known_sizes, Sizes());
   Reopen();  // Omitted lengths remain retryable across another restart.
@@ -2802,120 +2798,10 @@ TEST_F(RawSizePropertiesTest, PlainSSTHasNoRawSizeWork) {
   Open();
   Seed();
   CompactAll();
-  TablePropertiesCollection tables;
-  ASSERT_OK(db_->GetPropertiesOfAllTables(&tables));
-  for (const auto& table : tables) {
-    const auto& props = table.second->user_collected_properties;
-    ASSERT_EQ(0, props.count(kBlobRawSizesProperty));
-    ASSERT_EQ(0, props.count(kZstdBlobRawSizesProperty));
-    ASSERT_EQ(0, props.count("TitanDB.blob_raw_size_anchors.v1"));
-  }
+  ASSERT_TRUE(Sizes().empty());
   ASSERT_EQ(0, adapters);
   ASSERT_EQ(0, reads_);
   VerifyLive();
-}
-
-TEST_F(RawSizePropertiesTest, AddressMapSeekAndLegacyProperties) {
-  InternalKeyComparator comparator(BytewiseComparator());
-  std::vector<std::string> keys, values;
-  std::vector<uint64_t> expected;
-  BlobFileSizeCollector collector(true);
-  for (int i = 0; i < 3000; ++i) {
-    bool blob = i % 3 == 0 && (i < 700 || i > 2100);
-    for (int seq : {2, 1}) {
-      InternalKey key(GenKey(i), seq, blob ? kTypeTitanBlobIndex : kTypeValue);
-      uint64_t raw_size =
-          blob && i % 11 != 0 ? i * 10 + seq : kUnknownBlobRawSize;
-      std::string value = "inline";
-      if (blob) {
-        BlobIndex index;
-        index.file_number = 1 + i % 5;
-        index.blob_handle.offset = (i / 5) * 100 + seq;
-        index.blob_handle.size = 30;
-        value.clear();
-        index.EncodeTo(&value);
-      }
-      keys.push_back(key.Encode().ToString());
-      values.push_back(value);
-      expected.push_back(raw_size);
-      ASSERT_OK(collector.AddUserKeyWithTitanBlobRawSize(
-          GenKey(i), value, blob ? kEntryBlobIndex : kEntryPut, seq, 0,
-          raw_size));
-    }
-  }
-  // A duplicate address with an unknown size must preserve the known value.
-  ASSERT_OK(collector.AddUserKeyWithTitanBlobRawSize(
-      GenKey(3), values[6], kEntryBlobIndex, 1, 0, kUnknownBlobRawSize));
-  auto properties = std::make_shared<TableProperties>();
-  properties->num_entries = keys.size();
-  // Exercise the old property reader using the same encoded triples.
-  auto block = collector.FinishTitanBlobRawSizes();
-  ASSERT_FALSE(block.empty());
-  auto name = block.front() == kZSTD ? kZstdBlobRawSizesProperty
-                                     : kBlobRawSizesProperty;
-  properties->user_collected_properties[name] = block.substr(1);
-  ASSERT_OK(collector.Finish(&properties->user_collected_properties));
-  ASSERT_EQ(0, properties->user_collected_properties.count(
-                   "TitanDB.blob_raw_sizes.v1"));
-  ASSERT_EQ(0, properties->user_collected_properties.count(
-                   "TitanDB.blob_raw_size_anchors.v1"));
-  unsigned destroyed = 0;
-  class CountingIterator : public VectorIterator {
-   public:
-    using VectorIterator::VectorIterator;
-    void Next() override {
-      ++steps;
-      VectorIterator::Next();
-    }
-    unsigned steps = 0;
-  };
-  auto* input = new CountingIterator(keys, values, &comparator);
-  input->RegisterCleanup(
-      [](void* count, void*) { ++*static_cast<unsigned*>(count); }, &destroyed,
-      nullptr);
-  std::unique_ptr<InternalIterator> iter(NewRawSizeIterator(input, properties));
-  properties.reset();  // Iterator must keep the property buffers alive.
-  for (size_t i : {0u, 59u, 799u, 2400u, 4223u, 5998u}) {
-    input->steps = 0;
-    iter->Seek(keys[i]);
-    ASSERT_TRUE(iter->Valid());
-    ASSERT_EQ(keys[i], iter->key());
-    ASSERT_EQ(expected[i], iter->GetTitanBlobRawSize());
-    for (size_t j = i + 1; j < std::min(i + 5, keys.size()); ++j) {
-      iter->Next();
-      ASSERT_EQ(keys[j], iter->key());
-      ASSERT_EQ(expected[j], iter->GetTitanBlobRawSize());
-    }
-    ASSERT_EQ(std::min(size_t(4), keys.size() - i - 1), input->steps);
-  }
-  input->steps = 0;
-  iter->SeekToFirst();
-  for (size_t i = 0; i < keys.size(); ++i, iter->Next()) {
-    ASSERT_EQ(keys[i], iter->key());
-    ASSERT_EQ(expected[i], iter->GetTitanBlobRawSize());
-  }
-  ASSERT_FALSE(iter->Valid());
-  ASSERT_EQ(keys.size(), input->steps);  // No extra walks for map lookup.
-  iter.reset();
-  ASSERT_EQ(1, destroyed);
-
-  auto empty = std::make_shared<TableProperties>();
-  empty->user_collected_properties[kBlobRawSizesProperty] = "";
-  auto* plain = new VectorIterator(keys, values, &comparator);
-  ASSERT_EQ(plain, NewRawSizeIterator(plain, empty));
-  delete plain;
-  auto bad = std::make_shared<TableProperties>();
-  bad->user_collected_properties[kBlobRawSizesProperty] = std::string(8, '\0');
-  plain = new VectorIterator(keys, values, &comparator);
-  ASSERT_EQ(plain, NewRawSizeIterator(plain, bad));
-  delete plain;
-  auto legacy = std::make_shared<TableProperties>();
-  legacy->user_collected_properties["TitanDB.blob_raw_sizes.v1"] =
-      std::string(8, '\0');
-  legacy->user_collected_properties["TitanDB.blob_raw_size_anchors.v1"] = "old";
-  plain = new VectorIterator(keys, values, &comparator);
-  ASSERT_EQ(plain, NewRawSizeIterator(plain, legacy));
-  delete plain;
 }
 
 TEST_F(RawSizePropertiesTest, RangeDeletionAndSubcompaction) {

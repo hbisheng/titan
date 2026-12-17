@@ -68,8 +68,7 @@ InternalIterator *TitanTableFactory::WrapCompactionIterator(
   // Current compaction inputs are heap allocated. Keep other allocation
   // modes unwrapped; the builder can still backfill missing sizes.
   if (!cf_options_.enable_blob_raw_size_properties || arena) return input;
-  return NewRawSizeIterator(input, reader.GetTableProperties(), &reader,
-                            options.rate_limiter_priority);
+  return NewRawSizeIterator(input, reader, options.rate_limiter_priority);
 }
 
 TableBuilder *TitanTableFactory::NewTableBuilder(
