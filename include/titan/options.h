@@ -74,7 +74,7 @@ struct ImmutableTitanCFOptions;
 struct MutableTitanCFOptions;
 
 struct TitanCFOptions : public ColumnFamilyOptions {
-  // Persist per-BlobIndex raw value sizes in SST properties. Legacy BlobIndex
+  // Persist per-BlobIndex raw sizes in an optional SST meta block. BlobIndex
   // and WAL encodings are unchanged. Enabling may read blobs during backfill.
   bool enable_blob_raw_size_properties = false;
 

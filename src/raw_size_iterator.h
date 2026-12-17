@@ -2,14 +2,16 @@
 
 #include "rocksdb/table_properties.h"
 #include "table/internal_iterator.h"
+#include "table/table_reader.h"
 
 namespace rocksdb {
 namespace titandb {
 
-// Own a heap-allocated compaction input and reuse its property buffers.
-// Ordinary/legacy SSTs keep the original input.
+// TableCache keeps the reader alive until it releases the returned iterator.
 InternalIterator* NewRawSizeIterator(
-    InternalIterator* input, std::shared_ptr<const TableProperties> properties);
+    InternalIterator* input, std::shared_ptr<const TableProperties> properties,
+    const TableReader* reader = nullptr,
+    Env::IOPriority priority = Env::IO_TOTAL);
 
 }  // namespace titandb
 }  // namespace rocksdb

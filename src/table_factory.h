@@ -40,10 +40,10 @@ class TitanTableFactory : public TableFactory {
       std::unique_ptr<TableReader>* result,
       bool prefetch_index_and_filter_in_cache = true) const override;
 
-  InternalIterator* WrapCompactionIterator(
-      InternalIterator* input, const InternalKeyComparator& comparator,
-      std::shared_ptr<const TableProperties> properties,
-      Arena* arena) const override;
+  InternalIterator* WrapCompactionIterator(InternalIterator* input,
+                                           const TableReader& reader,
+                                           const ReadOptions& options,
+                                           Arena* arena) const override;
 
   TableBuilder* NewTableBuilder(const TableBuilderOptions& options,
                                 WritableFileWriter* file) const override;

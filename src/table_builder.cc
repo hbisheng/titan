@@ -197,7 +197,7 @@ uint64_t TitanTableBuilder::ResolveRawSize(const Slice& value,
 void TitanTableBuilder::AddWithRawSize(const Slice& key, const Slice& value,
                                        uint64_t raw_size) {
   if (cf_options_.enable_blob_raw_size_properties) {
-    // Feed both Titan's size property and TiKV's range index. Forward unknown
+    // Feed both Titan's meta block and TiKV's range index. Forward unknown
     // as Some(MAX) so the range collector uses the encoded blob length.
     base_builder_->AddWithTitanBlobRawSize(key, value, raw_size);
   } else {

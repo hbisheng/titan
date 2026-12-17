@@ -2303,17 +2303,38 @@ class RawSizePropertiesTest : public TitanDBTest {
     for (const auto& table : tables) files.push_back(table.first);
     ASSERT_OK(db_->CompactFiles(CompactionOptions(), files, 6));
   }
+  void ReadSizes(const std::string& path, std::vector<uint64_t>* sizes) {
+    std::unique_ptr<RandomAccessFileReader> file;
+    ASSERT_OK(RandomAccessFileReader::Create(env_->GetFileSystem(), path,
+                                             FileOptions(), &file, nullptr));
+    uint64_t size;
+    ASSERT_OK(env_->GetFileSize(path, &size));
+    ImmutableOptions opts(options_, options_);
+    EnvOptions env;
+    TableReaderOptions ro(opts, options_.prefix_extractor, env,
+                          opts.internal_comparator, false);
+    std::unique_ptr<TableReader> reader;
+    ASSERT_OK(options_.table_factory->NewTableReader(ro, std::move(file), size,
+                                                     &reader));
+    if (!reader->HasTitanBlobRawSizes()) return;
+    BlockContents block;
+    ASSERT_OK(reader->ReadTitanBlobRawSizes(ReadOptions(), &block));
+    auto entries = DecodeBlobRawSizeBlock(
+        block.data, reader->GetTableProperties()->num_entries);
+    ASSERT_TRUE(entries.bytes);
+    for (size_t i = 0; i < entries.bytes->size() / entries.entry_bytes; ++i) {
+      sizes->push_back(entries.RawSizeAt(i));
+    }
+  }
   std::vector<uint64_t> Sizes() {
     TablePropertiesCollection tables;
     EXPECT_OK(db_->GetPropertiesOfAllTables(&tables));
     std::vector<uint64_t> sizes;
     for (const auto& table : tables) {
-      auto entries = ReadBlobRawSizeEntries(table.second);
-      if (!entries.bytes) continue;
-      EXPECT_EQ(0, entries.bytes->size() % entries.entry_bytes);
-      for (size_t i = 0; i < entries.bytes->size() / entries.entry_bytes; ++i) {
-        sizes.push_back(entries.RawSizeAt(i));
-      }
+      const auto& props = table.second->user_collected_properties;
+      EXPECT_EQ(0, props.count(kBlobRawSizesProperty));
+      EXPECT_EQ(0, props.count(kZstdBlobRawSizesProperty));
+      ReadSizes(table.first, &sizes);
     }
     std::sort(sizes.begin(), sizes.end());
     return sizes;
@@ -2343,6 +2364,35 @@ TEST_F(RawSizePropertiesTest, FlushAndCompactionReuse) {
   CompactFiles();
   CheckSingleOutput();
   ASSERT_EQ(0, reads_);
+}
+
+TEST_F(RawSizePropertiesTest, ReadBlockOnlyForRetainedBlobs) {
+  Open();
+  Seed();
+  CompactAll();
+  CheckSingleOutput();
+
+  std::atomic<unsigned> loads{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTable::ReadTitanBlobRawSizes", [&](void*) { ++loads; });
+  Reopen();  // Includes GC initialization.
+  TablePropertiesCollection tables;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&tables));
+  ASSERT_EQ(1, tables.size());
+  VerifyLive();
+  ASSERT_EQ(0, loads);
+  CompactAll();
+  ASSERT_EQ(1, loads);  // All 96 entries share the same block.
+  ASSERT_EQ(0, reads_);
+
+  for (int i = 0; i < 96; ++i) {
+    ASSERT_OK(db_->Delete(WriteOptions(), GenKey(i)));
+  }
+  Flush();
+  CompactAll();
+  ASSERT_EQ(1, loads);  // No BlobIndex survived this compaction.
+  SyncPoint::GetInstance()->ClearCallBack(
+      "BlockBasedTable::ReadTitanBlobRawSizes");
 }
 
 TEST_F(RawSizePropertiesTest, LevelMergeAndFallbackKeepSizes) {
@@ -2380,7 +2430,7 @@ TEST_F(RawSizePropertiesTest, LegacyBackfillAndDowngrade) {
   reads_ = 0;
   CompactAll();
   ASSERT_EQ(0, reads_);
-  // Old-format writer ignores the new property, then drops it on rewrite.
+  // Disabling the feature drops the optional block on rewrite.
   options_.enable_blob_raw_size_properties = false;
   Reopen();
   VerifyLive();
@@ -2798,6 +2848,12 @@ TEST_F(RawSizePropertiesTest, AddressMapSeekAndLegacyProperties) {
       GenKey(3), values[6], kEntryBlobIndex, 1, 0, kUnknownBlobRawSize));
   auto properties = std::make_shared<TableProperties>();
   properties->num_entries = keys.size();
+  // Exercise the old property reader using the same encoded triples.
+  auto block = collector.FinishTitanBlobRawSizes();
+  ASSERT_FALSE(block.empty());
+  auto name = block.front() == kZSTD ? kZstdBlobRawSizesProperty
+                                     : kBlobRawSizesProperty;
+  properties->user_collected_properties[name] = block.substr(1);
   ASSERT_OK(collector.Finish(&properties->user_collected_properties));
   ASSERT_EQ(0, properties->user_collected_properties.count(
                    "TitanDB.blob_raw_sizes.v1"));

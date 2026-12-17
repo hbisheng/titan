@@ -44,6 +44,7 @@ class BlobFileSizeCollector final : public TablePropertiesCollector {
                                         EntryType type, SequenceNumber seq,
                                         uint64_t file_size,
                                         uint64_t raw_size) override;
+  std::string FinishTitanBlobRawSizes() override;
   Status Finish(UserCollectedProperties* properties) override;
   UserCollectedProperties GetReadableProperties() const override {
     return UserCollectedProperties();
@@ -52,7 +53,7 @@ class BlobFileSizeCollector final : public TablePropertiesCollector {
 
  private:
   bool collect_raw_sizes_;
-  // Sorted at Finish by (file number, offset, raw size).
+  // Sorted by (file number, offset, raw size).
   std::vector<std::tuple<uint64_t, uint64_t, uint32_t>> raw_sizes_;
   std::map<uint64_t, uint64_t> blob_files_size_;
 };

@@ -14,19 +14,54 @@ namespace titandb {
 const char kBlobRawSizesProperty[] = "TitanDB.blob_raw_sizes";
 const char kZstdBlobRawSizesProperty[] = "TitanDB.blob_raw_sizes.zstd";
 
-void StoreBlobRawSizeEntries(std::string entries,
-                             UserCollectedProperties* props) {
+std::string EncodeBlobRawSizeBlock(std::string entries) {
 #if ZSTD_VERSION_NUMBER >= 10300
-  // A short or incompressible property can be smaller in its original format.
-  std::string compressed(entries.size(), '\0');
-  size_t n = ZSTD_compress(compressed.data(), compressed.size(), entries.data(),
-                           entries.size(), 3);
+  std::string compressed(entries.size() + 1, '\0');
+  size_t n = ZSTD_compress(compressed.data() + 1, entries.size(),
+                           entries.data(), entries.size(), 3);
   if (!ZSTD_isError(n) && n < entries.size()) {
-    props->emplace(kZstdBlobRawSizesProperty, compressed.substr(0, n));
-    return;
+    compressed[0] = kZSTD;
+    compressed.resize(n + 1);
+    return compressed;
   }
 #endif
-  props->emplace(kBlobRawSizesProperty, std::move(entries));
+  entries.insert(entries.begin(), kNoCompression);
+  return entries;
+}
+
+namespace {
+BlobRawSizeEntries DecompressEntries(const Slice& frame, uint64_t num_entries,
+                                     size_t stride) {
+#if ZSTD_VERSION_NUMBER >= 10300
+  auto size = ZSTD_getFrameContentSize(frame.data(), frame.size());
+  // Each distinct address comes from at least one SST entry.
+  if (size == 0 || size > std::string().max_size() || size % stride != 0 ||
+      size / stride > num_entries) {
+    return {};
+  }
+  auto entries = std::make_shared<std::string>(size, '\0');
+  size_t n = ZSTD_decompress(entries->data(), entries->size(), frame.data(),
+                             frame.size());
+  if (n == size) return {std::move(entries), stride};
+#endif
+  return {};
+}
+}  // namespace
+
+BlobRawSizeEntries DecodeBlobRawSizeBlock(Slice block, uint64_t num_entries) {
+  if (block.empty()) return {};
+  const char encoding = block[0];
+  block.remove_prefix(1);
+  if (encoding == kZSTD) {
+    return DecompressEntries(block, num_entries, kRawSizeEntryBytes);
+  }
+  if (encoding != kNoCompression || block.empty() ||
+      block.size() % kRawSizeEntryBytes != 0 ||
+      block.size() / kRawSizeEntryBytes > num_entries) {
+    return {};
+  }
+  return {std::make_shared<std::string>(block.data(), block.size()),
+          kRawSizeEntryBytes};
 }
 
 uint64_t BlobRawSizeEntries::RawSizeAt(size_t index) const {
@@ -58,24 +93,11 @@ BlobRawSizeEntries ReadBlobRawSizeEntries(
       return {std::shared_ptr<const std::string>(table, &plain->second),
               format.entry_bytes};
     }
-#if ZSTD_VERSION_NUMBER >= 10300
     auto it = props.find(format.zstd);
-    if (it == props.end()) continue;
-    const auto& frame = it->second;
-    auto size = ZSTD_getFrameContentSize(frame.data(), frame.size());
-    // Each distinct address comes from at least one SST entry. Bound the
-    // allocation before trusting the length from the frame header.
-    if (size == 0 || size > std::string().max_size() ||
-        size % format.entry_bytes != 0 ||
-        size / format.entry_bytes > table->num_entries) {
-      return {};
+    if (it != props.end()) {
+      return DecompressEntries(it->second, table->num_entries,
+                               format.entry_bytes);
     }
-    auto entries = std::make_shared<std::string>(size, '\0');
-    size_t n = ZSTD_decompress(entries->data(), entries->size(), frame.data(),
-                               frame.size());
-    if (n == size) return {std::move(entries), format.entry_bytes};
-    return {};
-#endif
   }
   return {};
 }

@@ -168,12 +168,14 @@ TEST_F(BlobFileSizeCollectorTest, UnknownSizesDoNotAffectFileAccounting) {
     auto table = std::make_shared<TableProperties>();
     table->num_entries = 4;
     auto& properties = table->user_collected_properties;
+    auto block = collector.FinishTitanBlobRawSizes();
     ASSERT_OK(collector.Finish(&properties));
+    ASSERT_EQ(1, properties.size());
     Slice encoded(properties.at(BlobFileSizeCollector::kPropertiesName));
     std::map<uint64_t, uint64_t> file_sizes;
     ASSERT_TRUE(BlobFileSizeCollector::Decode(&encoded, &file_sizes));
     ASSERT_EQ(40, file_sizes.at(1));
-    auto result = ReadBlobRawSizeEntries(table);
+    auto result = DecodeBlobRawSizeBlock(block, table->num_entries);
     if (all_unknown) {
       ASSERT_FALSE(result.bytes);
     } else {
@@ -187,7 +189,7 @@ TEST_F(BlobFileSizeCollectorTest, UnknownSizesDoNotAffectFileAccounting) {
   }
 }
 
-TEST_F(BlobFileSizeCollectorTest, RawSizePropertyFormats) {
+TEST_F(BlobFileSizeCollectorTest, RawSizeBlockAndLegacyProperties) {
   auto table = std::make_shared<TableProperties>();
   auto& props = table->user_collected_properties;
   table->num_entries = 256;
@@ -204,32 +206,32 @@ TEST_F(BlobFileSizeCollectorTest, RawSizePropertyFormats) {
     props[name] = entries;
     ASSERT_EQ(&props.at(name), ReadBlobRawSizeEntries(table).bytes.get());
   }
-  props.clear();
-  StoreBlobRawSizeEntries(entries, &props);
-  ASSERT_EQ(1, props.size());
-  auto decoded = ReadBlobRawSizeEntries(table);
+  auto block = EncodeBlobRawSizeBlock(entries);
+  auto decoded = DecodeBlobRawSizeBlock(block, table->num_entries);
   ASSERT_TRUE(decoded.bytes);
   ASSERT_EQ(entries, *decoded.bytes);
+  ASSERT_FALSE(DecodeBlobRawSizeBlock(block, table->num_entries - 1).bytes);
 #if ZSTD_VERSION_NUMBER >= 10300
-  auto frame = props.at("TitanDB.blob_raw_sizes.zstd");
-  ASSERT_LT(frame.size(), entries.size());
-  --table->num_entries;  // Frame claims more entries than exist in the SST.
-  ASSERT_FALSE(ReadBlobRawSizeEntries(table).bytes);
-  ++table->num_entries;
-  props = {{"TitanDB.blob_raw_size_map.v3.zstd", frame}};
-  auto legacy = ReadBlobRawSizeEntries(table);
-  ASSERT_TRUE(legacy.bytes);
-  ASSERT_EQ(entries, *legacy.bytes);
-  props.begin()->second.pop_back();
-  ASSERT_FALSE(ReadBlobRawSizeEntries(table).bytes);
+  ASSERT_EQ(kZSTD, block.front());
+  ASSERT_LT(block.size(), entries.size());
+  for (const char* name :
+       {kZstdBlobRawSizesProperty, "TitanDB.blob_raw_size_map.v3.zstd"}) {
+    props = {{name, block.substr(1)}};
+    auto legacy = ReadBlobRawSizeEntries(table);
+    ASSERT_TRUE(legacy.bytes);
+    ASSERT_EQ(entries, *legacy.bytes);
+  }
 #else
-  ASSERT_EQ(1, props.count(kBlobRawSizesProperty));
+  ASSERT_EQ(kNoCompression, block.front());
 #endif
-  // A single incompressible triple stays uncompressed.
-  props.clear();
+  block.pop_back();
+  ASSERT_FALSE(DecodeBlobRawSizeBlock(block, table->num_entries).bytes);
   const std::string single = "abcdefghijklmnopqrst";
-  StoreBlobRawSizeEntries(single, &props);
-  ASSERT_EQ(single, props.at("TitanDB.blob_raw_sizes"));
+  block = EncodeBlobRawSizeBlock(single);
+  ASSERT_EQ(kNoCompression, block.front());
+  ASSERT_EQ(single, block.substr(1));
+  block[0] = 42;
+  ASSERT_FALSE(DecodeBlobRawSizeBlock(block, 1).bytes);
 }
 
 TEST_F(BlobFileSizeCollectorTest, ReadWideRawSizeProperties) {
