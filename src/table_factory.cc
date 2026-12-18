@@ -63,12 +63,12 @@ Status TitanTableFactory::NewTableReader(
 }
 
 InternalIterator *TitanTableFactory::WrapCompactionIterator(
-    InternalIterator *input, const InternalKeyComparator &comparator,
-    std::shared_ptr<const TableProperties> properties, Arena *arena) const {
+    InternalIterator *input, const TableReader &reader,
+    const ReadOptions &options, Arena *arena) const {
   // Current compaction inputs are heap allocated. Keep other allocation
   // modes unwrapped; the builder can still backfill missing sizes.
-  if (!cf_options_.enable_blob_raw_size_properties || arena) return input;
-  return NewRawSizeIterator(input, std::move(properties));
+  if (!cf_options_.enable_blob_raw_size || arena) return input;
+  return NewRawSizeIterator(input, reader, options.rate_limiter_priority);
 }
 
 TableBuilder *TitanTableFactory::NewTableBuilder(
@@ -76,7 +76,7 @@ TableBuilder *TitanTableFactory::NewTableBuilder(
   std::unique_ptr<TableBuilder> base_builder(
       base_factory_->NewTableBuilder(options, file));
   if (!blob_file_set_->IsOpened()) {
-    if (cf_options_.enable_blob_raw_size_properties)
+    if (cf_options_.enable_blob_raw_size)
       return new RecoveryTableBuilder(std::move(base_builder));
     return base_builder.release();
   }
@@ -96,7 +96,7 @@ TableBuilder *TitanTableFactory::NewTableBuilder(
   }
 
   Env::IOPriority backfill_priority = Env::IO_TOTAL;
-  if (cf_options.enable_blob_raw_size_properties && db_options_.rate_limiter &&
+  if (cf_options.enable_blob_raw_size && db_options_.rate_limiter &&
       db_options_.rate_limiter->IsRateLimited(RateLimiter::OpType::kRead)) {
     // RocksDB sets the output file's priority for this flush or compaction.
     backfill_priority = file->writable_file()->GetIOPriority();

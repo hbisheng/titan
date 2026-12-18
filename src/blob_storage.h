@@ -35,7 +35,7 @@ class BlobStorage {
         destroyed_(false),
         stats_(stats),
         initialized_(initialized) {
-    if (_cf_options.enable_blob_raw_size_properties) {
+    if (_cf_options.enable_blob_raw_size) {
       raw_size_cache_ = std::make_shared<BlobRawSizeCache>();
     }
   }

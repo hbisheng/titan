@@ -6,77 +6,54 @@
 
 #include "rocksdb/advanced_cache.h"
 #include "util.h"
-#include "util/coding.h"
 
 namespace rocksdb {
 namespace titandb {
 
-const char kBlobRawSizesProperty[] = "TitanDB.blob_raw_sizes";
-const char kZstdBlobRawSizesProperty[] = "TitanDB.blob_raw_sizes.zstd";
+constexpr char kRawSizeBlockVersion = 1;
+constexpr size_t kRawSizeHeaderBytes = 2;
 
-void StoreBlobRawSizeEntries(std::string entries,
-                             UserCollectedProperties* props) {
+std::string EncodeBlobRawSizeBlock(std::string entries) {
 #if ZSTD_VERSION_NUMBER >= 10300
-  // A short or incompressible property can be smaller in its original format.
-  std::string compressed(entries.size(), '\0');
-  size_t n = ZSTD_compress(compressed.data(), compressed.size(), entries.data(),
-                           entries.size(), 3);
+  std::string compressed(entries.size() + kRawSizeHeaderBytes, '\0');
+  size_t n = ZSTD_compress(compressed.data() + kRawSizeHeaderBytes,
+                           entries.size(), entries.data(), entries.size(), 3);
   if (!ZSTD_isError(n) && n < entries.size()) {
-    props->emplace(kZstdBlobRawSizesProperty, compressed.substr(0, n));
-    return;
+    compressed[0] = kRawSizeBlockVersion;
+    compressed[1] = kZSTD;
+    compressed.resize(n + kRawSizeHeaderBytes);
+    return compressed;
   }
 #endif
-  props->emplace(kBlobRawSizesProperty, std::move(entries));
+  entries.insert(entries.begin(), {kRawSizeBlockVersion, kNoCompression});
+  return entries;
 }
 
-uint64_t BlobRawSizeEntries::RawSizeAt(size_t index) const {
-  const char* size = bytes->data() + index * entry_bytes + 2 * sizeof(uint64_t);
-  return entry_bytes == kRawSizeEntryBytes ? DecodeFixed32(size)
-                                           : DecodeFixed64(size);
-}
-
-BlobRawSizeEntries ReadBlobRawSizeEntries(
-    const std::shared_ptr<const TableProperties>& table) {
-  struct Format {
-    const char* plain;
-    const char* zstd;
-    size_t entry_bytes;
-  };
-  static constexpr Format formats[] = {
-      {kBlobRawSizesProperty, kZstdBlobRawSizesProperty, kRawSizeEntryBytes},
-      // Earlier draft builds used these names for compact and wide entries.
-      {"TitanDB.blob_raw_size_map.v3", "TitanDB.blob_raw_size_map.v3.zstd",
-       kRawSizeEntryBytes},
-      {"TitanDB.blob_raw_size_map.v1", "TitanDB.blob_raw_size_map.v2",
-       3 * sizeof(uint64_t)},
-  };
-
-  const auto& props = table->user_collected_properties;
-  for (const auto& format : formats) {
-    auto plain = props.find(format.plain);
-    if (plain != props.end()) {
-      return {std::shared_ptr<const std::string>(table, &plain->second),
-              format.entry_bytes};
-    }
-#if ZSTD_VERSION_NUMBER >= 10300
-    auto it = props.find(format.zstd);
-    if (it == props.end()) continue;
-    const auto& frame = it->second;
-    auto size = ZSTD_getFrameContentSize(frame.data(), frame.size());
-    // Each distinct address comes from at least one SST entry. Bound the
-    // allocation before trusting the length from the frame header.
-    if (size == 0 || size > std::string().max_size() ||
-        size % format.entry_bytes != 0 ||
-        size / format.entry_bytes > table->num_entries) {
-      return {};
-    }
-    auto entries = std::make_shared<std::string>(size, '\0');
-    size_t n = ZSTD_decompress(entries->data(), entries->size(), frame.data(),
-                               frame.size());
-    if (n == size) return {std::move(entries), format.entry_bytes};
+std::string DecodeBlobRawSizeBlock(Slice block, uint64_t num_entries) {
+  // A newer entry layout can be skipped and backfilled from the blobs.
+  if (block.size() < kRawSizeHeaderBytes || block[0] != kRawSizeBlockVersion)
     return {};
-#endif
+  const char encoding = block[1];
+  block.remove_prefix(kRawSizeHeaderBytes);
+  // Each address comes from at least one SST entry. Bound the decoded
+  // length before allocating memory based on a Zstd frame header.
+  auto valid_size = [num_entries](uint64_t size) {
+    return size > 0 && size <= std::string().max_size() &&
+           size % kRawSizeEntryBytes == 0 &&
+           size / kRawSizeEntryBytes <= num_entries;
+  };
+  if (encoding == kNoCompression && valid_size(block.size()))
+    return block.ToString();
+#if ZSTD_VERSION_NUMBER >= 10300
+  if (encoding == kZSTD) {
+    auto size = ZSTD_getFrameContentSize(block.data(), block.size());
+    if (!valid_size(size)) return {};
+    std::string entries(size, '\0');
+    if (ZSTD_decompress(entries.data(), size, block.data(), block.size()) ==
+        size)
+      return entries;
   }
+#endif
   return {};
 }
 

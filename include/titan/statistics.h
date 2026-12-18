@@ -56,7 +56,7 @@ enum TickerType : uint32_t {
   TITAN_GC_TRIGGER_NEXT,
 
   // Auxiliary reads to recover missing raw lengths while building an SST.
-  // Known property entries and GC size-cache hits do not issue these reads.
+  // Sizes found in the meta block or GC cache skip the blob read.
   TITAN_BLOB_RAW_SIZE_BACKFILL_READS,
   TITAN_BLOB_RAW_SIZE_BACKFILL_READ_FAILURES,
 

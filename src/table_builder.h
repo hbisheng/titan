@@ -53,6 +53,12 @@ class TitanTableBuilder : public TableBuilder {
 
   uint64_t FileSize() const override;
 
+  // Tell RocksDB where to start prefetching, past the raw size block.
+  uint64_t GetTailSize() const override {
+    return cf_options_.enable_blob_raw_size ? base_builder_->GetTailSize()
+                                            : TableBuilder::GetTailSize();
+  }
+
   bool NeedCompact() const override;
 
   TableProperties GetTableProperties() const override;
