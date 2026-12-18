@@ -30,12 +30,7 @@ class TitanTableBuilder : public TableBuilder {
         stats_(stats),
         backfill_priority_(backfill_priority),
         target_level_(target_level),
-        merge_level_(merge_level) {
-    if (!blob_storage_ &&
-        cf_options_.blob_run_mode == TitanBlobRunMode::kNormal) {
-      status_ = Status::ColumnFamilyDropped();
-    }
-  }
+        merge_level_(merge_level) {}
 
   void Add(const Slice& key, const Slice& value) override;
   void AddWithTitanBlobRawSize(const Slice& key, const Slice& value,
@@ -110,7 +105,8 @@ class TitanTableBuilder : public TableBuilder {
   std::unique_ptr<BlobFileHandle> blob_handle_;
   std::shared_ptr<BlobFileManager> blob_manager_;
   std::unique_ptr<BlobFileBuilder> blob_builder_;
-  // A dropped CF can still have a builder completing its current entry.
+  // Keep storage alive during backfill. It may already be absent if the CF
+  // handle was released while RocksDB still had a flush or compaction pending.
   std::shared_ptr<BlobStorage> blob_storage_;
   std::vector<
       std::pair<std::shared_ptr<BlobFileMeta>, std::unique_ptr<BlobFileHandle>>>

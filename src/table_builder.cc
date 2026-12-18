@@ -83,7 +83,7 @@ void TitanTableBuilder::AddImpl(const Slice& key, const Slice& value,
       AddBlob(ikey, copy);
     }
   } else if (ikey.type == kTypeTitanBlobIndex && cf_options_.level_merge &&
-             target_level_ >= merge_level_ &&
+             target_level_ >= merge_level_ && blob_storage_ &&
              cf_options_.blob_run_mode == TitanBlobRunMode::kNormal) {
     // we merge value to new blob file
     BlobIndex index;
@@ -91,9 +91,7 @@ void TitanTableBuilder::AddImpl(const Slice& key, const Slice& value,
     if (!ok()) {
       return;
     }
-    auto storage = blob_storage_;
-    assert(storage != nullptr);
-    auto blob_file = storage->FindFile(index.file_number).lock();
+    auto blob_file = blob_storage_->FindFile(index.file_number).lock();
     if (ShouldMerge(blob_file)) {
       BlobRecord record;
       OwnedSlice buffer;
