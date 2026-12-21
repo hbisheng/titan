@@ -59,6 +59,8 @@ enum class TitanBlobRunMode {
                   // and store the value in SST file.
 };
 
+enum class BlobRawSizeBackfillMode : uint8_t { kOff, kManual, kAuto };
+
 struct TitanOptionsHelper {
   static std::map<TitanBlobRunMode, std::string> blob_run_mode_to_string;
   static std::unordered_map<std::string, TitanBlobRunMode>
@@ -76,6 +78,11 @@ struct MutableTitanCFOptions;
 struct TitanCFOptions : public ColumnFamilyOptions {
   // Persist raw blob sizes in SSTs. Backfill may read existing blobs.
   bool enable_blob_raw_size = false;
+  // Controls only extra reads. Flush and compaction always keep known sizes.
+  BlobRawSizeBackfillMode blob_raw_size_backfill_mode =
+      BlobRawSizeBackfillMode::kOff;
+  // Logical blob reads per second across this CF's builders. Zero is unlimited.
+  uint32_t blob_raw_size_backfill_rate = 0;
 
   // The smallest value to store in blob files. Value smaller than
   // this threshold will be inlined in base DB.
@@ -232,11 +239,15 @@ struct MutableTitanCFOptions {
   MutableTitanCFOptions() : MutableTitanCFOptions(TitanCFOptions()) {}
 
   explicit MutableTitanCFOptions(const TitanCFOptions& opts)
-      : blob_run_mode(opts.blob_run_mode),
+      : blob_raw_size_backfill_mode(opts.blob_raw_size_backfill_mode),
+        blob_raw_size_backfill_rate(opts.blob_raw_size_backfill_rate),
+        blob_run_mode(opts.blob_run_mode),
         min_blob_size(opts.min_blob_size),
         blob_file_compression(opts.blob_file_compression),
         blob_file_discardable_ratio(opts.blob_file_discardable_ratio) {}
 
+  BlobRawSizeBackfillMode blob_raw_size_backfill_mode;
+  uint32_t blob_raw_size_backfill_rate;
   TitanBlobRunMode blob_run_mode;
   uint64_t min_blob_size;
   CompressionType blob_file_compression;

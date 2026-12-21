@@ -1,11 +1,19 @@
 #pragma once
 
+#include <optional>
+
 #include "rocksdb/cache.h"
 #include "rocksdb/slice.h"
-#include "titan/blob_raw_size.h"
 
 namespace rocksdb {
 namespace titandb {
+
+// Titan encodes the original value length as varint32. Never truncate a
+// wider hint from the builder or cache into a valid-looking length.
+inline std::optional<uint32_t> ToBlobRawSize(uint64_t size) {
+  if (size > UINT32_MAX) return std::nullopt;
+  return static_cast<uint32_t>(size);
+}
 
 // Block header: one format version byte followed by one compression byte.
 // V1 stores plain entries or a single Zstd frame. Each entry contains a

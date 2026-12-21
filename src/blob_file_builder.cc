@@ -1,5 +1,6 @@
 #include "blob_file_builder.h"
 
+#include "blob_raw_size.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/meta_blocks.h"
 #include "util/crc32c.h"
@@ -76,7 +77,7 @@ void BlobFileBuilder::Add(const BlobRecord& record,
   if (!ok()) return;
   // Capture the value length before compression. Dictionary training can delay
   // output, so keep it in the same context that receives the new BlobIndex.
-  ctx->raw_value_size = record.value.size();
+  ctx->raw_value_size = ToBlobRawSize(record.value.size());
   std::string key = record.key.ToString();
   if (builder_state_ == BuilderState::kBuffered) {
     std::string record_str;

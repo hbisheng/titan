@@ -4,6 +4,7 @@
 #define __STDC_FORMAT_MACROS
 #endif
 
+#include <charconv>
 #include <cinttypes>
 
 #include "db/arena_wrapped_db_iter.h"
@@ -1105,7 +1106,30 @@ Status TitanDBImpl::ExtractTitanCfOptions(
   for (auto it = new_options.begin(); it != new_options.end();) {
     const std::string& name = it->first;
     const std::string& value = it->second;
-    if (name == "blob_run_mode") {
+    if (name == "blob_raw_size_backfill_mode") {
+      if (value == "off") {
+        mutable_cf_options.blob_raw_size_backfill_mode =
+            BlobRawSizeBackfillMode::kOff;
+      } else if (value == "manual") {
+        mutable_cf_options.blob_raw_size_backfill_mode =
+            BlobRawSizeBackfillMode::kManual;
+      } else if (value == "auto") {
+        mutable_cf_options.blob_raw_size_backfill_mode =
+            BlobRawSizeBackfillMode::kAuto;
+      } else {
+        return Status::InvalidArgument(name, value);
+      }
+      it = new_options.erase(it);
+      changed = true;
+    } else if (name == "blob_raw_size_backfill_rate") {
+      const auto* end = value.data() + value.size();
+      auto result = std::from_chars(
+          value.data(), end, mutable_cf_options.blob_raw_size_backfill_rate);
+      if (result.ec != std::errc() || result.ptr != end)
+        return Status::InvalidArgument(name, value);
+      it = new_options.erase(it);
+      changed = true;
+    } else if (name == "blob_run_mode") {
       auto run_mode_mapping_pos = blob_run_mode_string_map.find(value);
       if (run_mode_mapping_pos == blob_run_mode_string_map.end()) {
         return Status::InvalidArgument("No blob_run_mode defined for " + value);

@@ -312,7 +312,9 @@ void BlobGCJob::BatchWriteNewIndices(BlobFileBuilder::OutContexts& contexts,
     blob_index.EncodeTo(&index_entry);
     // Pass this value length to flush. After cache eviction or restart,
     // flush can read the new blob to recover it.
-    if (raw_size_cache_) raw_size_cache_->Put(index_entry, ctx->raw_value_size);
+    if (raw_size_cache_ && ctx->raw_value_size) {
+      raw_size_cache_->Put(index_entry, *ctx->raw_value_size);
+    }
     // Store WriteBatch for rewriting new Key-Index pairs to LSM
     GarbageCollectionWriteCallback callback(cfh, ikey.user_key.ToString(),
                                             original_index, blob_index);

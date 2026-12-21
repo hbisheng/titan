@@ -9,6 +9,7 @@
 #include "blob_gc.h"
 #include "blob_raw_size.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rate_limiter.h"
 #include "titan_stats.h"
 
 namespace rocksdb {
@@ -37,6 +38,7 @@ class BlobStorage {
         initialized_(initialized) {
     if (_cf_options.enable_blob_raw_size) {
       raw_size_cache_ = std::make_shared<BlobRawSizeCache>();
+      UpdateBackfill(mutable_cf_options_);
     }
   }
 
@@ -62,6 +64,9 @@ class BlobStorage {
   const std::shared_ptr<BlobRawSizeCache>& raw_size_cache() const {
     return raw_size_cache_;
   }
+
+  // All active builders consult the same policy, including after SetOptions.
+  bool AllowRawSizeBackfill(bool manual_backfill, bool* limited) const;
 
   Cache* blob_cache() { return blob_cache_.get(); }
 
@@ -172,6 +177,13 @@ class BlobStorage {
 
   void SetMutableCFOptions(const MutableTitanCFOptions& options) {
     MutexLock l(&mutex_);
+    if (raw_size_cache_ &&
+        (options.blob_raw_size_backfill_mode !=
+             mutable_cf_options_.blob_raw_size_backfill_mode ||
+         options.blob_raw_size_backfill_rate !=
+             mutable_cf_options_.blob_raw_size_backfill_rate)) {
+      UpdateBackfill(options);
+    }
     mutable_cf_options_ = options;
   }
 
@@ -187,6 +199,12 @@ class BlobStorage {
   bool RemoveFile(uint64_t file_number);
 
   TitanDBOptions db_options_;
+  struct Backfill {
+    BlobRawSizeBackfillMode mode;
+    std::unique_ptr<RateLimiter> limiter;
+  };
+  void UpdateBackfill(const MutableTitanCFOptions& options);
+  std::shared_ptr<Backfill> backfill_;
   std::shared_ptr<BlobRawSizeCache> raw_size_cache_;
   TitanCFOptions cf_options_;
   MutableTitanCFOptions mutable_cf_options_;

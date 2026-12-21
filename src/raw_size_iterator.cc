@@ -38,17 +38,17 @@ class RawSizeIterator final : public InternalIterator {
   void SeekToLast() override { input_->SeekToLast(); }
   void Prev() override { input_->Prev(); }
   void Next() override { input_->Next(); }
-  uint64_t GetTitanBlobRawSize() const override {
+  std::optional<uint32_t> GetTitanBlobRawSize() const override {
     if (!Valid() || key().size() < 8 ||
         ExtractValueType(key()) != kTypeTitanBlobIndex)
-      return kUnknownBlobRawSize;
+      return std::nullopt;
     BlobIndex index;
     // Decode this iterator's current value so the hint always belongs to the
     // exact BlobIndex being forwarded to CompactionIterator.
     Slice value = input_->value();
-    if (!index.DecodeFrom(&value).ok()) return kUnknownBlobRawSize;
+    if (!index.DecodeFrom(&value).ok()) return std::nullopt;
     if (pending_reader_) LoadBlock();
-    if (raw_size_entries_.empty()) return kUnknownBlobRawSize;
+    if (raw_size_entries_.empty()) return std::nullopt;
     BlobAddress address{index.file_number, index.blob_handle.offset};
     const auto& entries = raw_size_entries_;
     size_t lo = 0, hi = entries.size() / kRawSizeEntryBytes;
@@ -61,7 +61,7 @@ class RawSizeIterator final : public InternalIterator {
     }
     if (lo == entries.size() / kRawSizeEntryBytes ||
         Address(entries.data() + lo * kRawSizeEntryBytes) != address)
-      return kUnknownBlobRawSize;
+      return std::nullopt;
     return DecodeFixed32(entries.data() + lo * kRawSizeEntryBytes +
                          2 * sizeof(uint64_t));
   }
