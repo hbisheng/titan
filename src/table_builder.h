@@ -1,11 +1,11 @@
 #pragma once
 
-#include "rocksdb/types.h"
-#include "table/table_builder.h"
-
 #include "blob_file_builder.h"
 #include "blob_file_manager.h"
 #include "blob_file_set.h"
+#include "blob_raw_size.h"
+#include "rocksdb/types.h"
+#include "table/table_builder.h"
 #include "titan/options.h"
 #include "titan_stats.h"
 
@@ -14,13 +14,14 @@ namespace titandb {
 
 class TitanTableBuilder : public TableBuilder {
  public:
-  TitanTableBuilder(uint32_t cf_id, const TitanDBOptions& db_options,
-                    const TitanCFOptions& cf_options,
-                    std::unique_ptr<TableBuilder> base_builder,
-                    std::shared_ptr<BlobFileManager> blob_manager,
-                    std::shared_ptr<BlobStorage> blob_storage,
-                    TitanStats* stats, int merge_level, int target_level,
-                    Env::IOPriority backfill_priority)
+  TitanTableBuilder(
+      uint32_t cf_id, const TitanDBOptions& db_options,
+      const TitanCFOptions& cf_options,
+      std::unique_ptr<TableBuilder> base_builder,
+      std::shared_ptr<BlobFileManager> blob_manager,
+      std::shared_ptr<BlobStorage> blob_storage, TitanStats* stats,
+      int merge_level, int target_level, Env::IOPriority backfill_priority,
+      std::shared_ptr<const TitanBlobBackfillRange> backfill_range)
       : cf_id_(cf_id),
         db_options_(db_options),
         cf_options_(cf_options),
@@ -29,13 +30,14 @@ class TitanTableBuilder : public TableBuilder {
         blob_storage_(std::move(blob_storage)),
         stats_(stats),
         backfill_priority_(backfill_priority),
+        backfill_range_(std::move(backfill_range)),
         target_level_(target_level),
         merge_level_(merge_level) {}
 
   void Add(const Slice& key, const Slice& value) override;
   void AddWithTitanBlobRawSize(const Slice& key, const Slice& value,
                                uint64_t raw_size) override {
-    AddImpl(key, value, raw_size);
+    AddImpl(key, value, ToBlobRawSize(raw_size));
   }
 
   Status status() const override;
@@ -90,12 +92,15 @@ class TitanTableBuilder : public TableBuilder {
   Status GetBlobRecord(const BlobIndex& index, BlobRecord* record,
                        OwnedSlice* buffer);
 
-  void AddImpl(const Slice& key, const Slice& value, uint64_t raw_size);
+  void AddImpl(const Slice& key, const Slice& value,
+               std::optional<uint32_t> raw_size);
   void AddBase(const Slice& key, const ParsedInternalKey& parsedKey,
-               const Slice& value, uint64_t raw_size);
+               const Slice& value, std::optional<uint32_t> raw_size);
 
-  uint64_t ResolveRawSize(const Slice& value, uint64_t raw_size);
-  void AddWithRawSize(const Slice& key, const Slice& value, uint64_t raw_size);
+  std::optional<uint32_t> ResolveRawSize(const Slice& user_key,
+                                         const Slice& value);
+  void AddWithRawSize(const Slice& key, const Slice& value,
+                      std::optional<uint32_t> raw_size);
 
   Status status_;
   uint32_t cf_id_;
@@ -118,6 +123,7 @@ class TitanTableBuilder : public TableBuilder {
       input_file_prefetchers_;
   TitanStats* stats_;
   const Env::IOPriority backfill_priority_;
+  const std::shared_ptr<const TitanBlobBackfillRange> backfill_range_;
 
   // target level in LSM-Tree for generated SSTs and blob files
   int target_level_;

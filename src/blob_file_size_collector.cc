@@ -45,16 +45,8 @@ bool BlobFileSizeCollector::Decode(
   return true;
 }
 
-Status BlobFileSizeCollector::AddUserKey(const Slice& key, const Slice& value,
-                                         EntryType type, SequenceNumber seq,
-                                         uint64_t file_size) {
-  return AddUserKeyWithTitanBlobRawSize(key, value, type, seq, file_size,
-                                        kUnknownBlobRawSize);
-}
-
-Status BlobFileSizeCollector::AddUserKeyWithTitanBlobRawSize(
-    const Slice& /*key*/, const Slice& value, EntryType type,
-    SequenceNumber /*seq*/, uint64_t /*file_size*/, uint64_t raw_size) {
+Status BlobFileSizeCollector::AddEntry(const Slice& value, EntryType type,
+                                       std::optional<uint32_t> raw_size) {
   if (type != kEntryBlobIndex) return Status::OK();
   BlobIndex index;
   Slice copy = value;
@@ -62,11 +54,9 @@ Status BlobFileSizeCollector::AddUserKeyWithTitanBlobRawSize(
   if (!s.ok()) return s;
   // Omit unknown lengths so a later rewrite can backfill them. These entries
   // still contribute to the GC file accounting below.
-  // Titan length-prefixes blob values with varint32. Leave any larger
-  // hint (including the unknown sentinel) out of the meta block.
-  if (collect_raw_sizes_ && raw_size <= UINT32_MAX) {
+  if (collect_raw_sizes_ && raw_size) {
     raw_sizes_.emplace_back(index.file_number, index.blob_handle.offset,
-                            static_cast<uint32_t>(raw_size));
+                            *raw_size);
   }
 
   auto iter = blob_files_size_.find(index.file_number);

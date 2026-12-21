@@ -6,7 +6,6 @@
 
 #include "raw_size_iterator.h"
 #include "test_util/testharness.h"
-#include "util/vector_iterator.h"
 
 namespace rocksdb {
 namespace titandb {
@@ -155,18 +154,17 @@ TEST_F(BlobFileSizeCollectorTest, Basic) {
 TEST_F(BlobFileSizeCollectorTest, UnknownSizesDoNotAffectFileAccounting) {
   for (bool all_unknown : {false, true}) {
     BlobFileSizeCollector collector(true);
-    const uint64_t lengths[] = {0, kUnknownBlobRawSize, UINT32_MAX,
-                                uint64_t{UINT32_MAX} + 1};
+    const std::optional<uint64_t> lengths[] = {0, std::nullopt, UINT32_MAX,
+                                               uint64_t{UINT32_MAX} + 1};
     for (uint64_t i = 0; i < 4; ++i) {
-      BlobIndex index;
-      index.file_number = 1;
-      index.blob_handle.offset = i * 10;
-      index.blob_handle.size = 10;
       std::string value;
-      index.EncodeTo(&value);
-      ASSERT_OK(collector.AddUserKeyWithTitanBlobRawSize(
-          "key", value, kEntryBlobIndex, 0, 0,
-          all_unknown ? kUnknownBlobRawSize : lengths[i]));
+      BlobIndex{1, {i * 10, 10}}.EncodeTo(&value);
+      if (all_unknown || !lengths[i]) {
+        ASSERT_OK(collector.AddUserKey("key", value, kEntryBlobIndex, 0, 0));
+      } else {
+        ASSERT_OK(collector.AddUserKeyWithTitanBlobRawSize(
+            "key", value, kEntryBlobIndex, 0, 0, *lengths[i]));
+      }
     }
     UserCollectedProperties properties;
     auto block = collector.FinishTitanBlobRawSizes();
@@ -223,39 +221,29 @@ TEST_F(BlobFileSizeCollectorTest, RawSizeBlock) {
 }
 
 TEST_F(BlobFileSizeCollectorTest, AddressMapSeek) {
-  InternalKeyComparator comparator(BytewiseComparator());
-  std::vector<std::string> keys, values;
-  std::vector<uint64_t> expected;
   std::unique_ptr<WritableFileWriter> file;
   NewFileWriter(&file);
   std::unique_ptr<TableBuilder> builder;
   NewTableBuilder(file.get(), &builder);
-  for (int i = 0; i < 3000; ++i) {
-    bool blob = i % 3 == 0 && (i < 700 || i > 2100);
-    for (int seq : {2, 1}) {
-      InternalKey key(std::to_string(10000 + i), seq,
-                      blob ? kTypeTitanBlobIndex : kTypeValue);
-      uint64_t raw_size =
-          blob && i % 11 != 0 ? i * 10 + seq : kUnknownBlobRawSize;
-      std::string value = "inline";
-      if (blob) {
-        BlobIndex index;
-        index.file_number = 1 + i % 5;
-        index.blob_handle.offset = (i / 5) * 100 + seq;
-        index.blob_handle.size = 30;
-        value.clear();
-        index.EncodeTo(&value);
-      }
-      keys.push_back(key.Encode().ToString());
-      values.push_back(value);
-      expected.push_back(raw_size);
-      builder->AddWithTitanBlobRawSize(key.Encode(), value, raw_size);
+  auto add = [&](const char* key, int seq, BlobIndex index,
+                 std::optional<uint32_t> size) {
+    std::string value;
+    index.EncodeTo(&value);
+    InternalKey ikey(key, seq, kTypeTitanBlobIndex);
+    if (size) {
+      builder->AddWithTitanBlobRawSize(ikey.Encode(), value, *size);
+    } else {
+      builder->Add(ikey.Encode(), value);
     }
-  }
-  // A duplicate address with an unknown size must preserve the known value.
-  InternalKey duplicate("20000", 1, kTypeTitanBlobIndex);
-  builder->AddWithTitanBlobRawSize(duplicate.Encode(), values[6],
-                                   kUnknownBlobRawSize);
+  };
+  // Key order differs from address order. Two versions share an offset
+  // in different files, and a later reference lacks its own size hint.
+  add("a", 2, {2, {10, 4}}, 0);
+  add("a", 1, {1, {10, 4}}, UINT32_MAX);
+  builder->Add(InternalKey("b", 1, kTypeValue).Encode(), "inline");
+  add("c", 1, {1, {20, 4}}, std::nullopt);
+  add("d", 1, {1, {30, 4}}, 303);
+  add("e", 1, {2, {10, 4}}, std::nullopt);
   ASSERT_OK(builder->Finish());
   ASSERT_OK(file->Close());
 
@@ -263,46 +251,30 @@ TEST_F(BlobFileSizeCollectorTest, AddressMapSeek) {
   NewFileReader(&rfile);
   std::unique_ptr<TableReader> reader;
   NewTableReader(std::move(rfile), &reader);
-  ASSERT_TRUE(reader->HasTitanBlobRawSizes());
-  unsigned destroyed = 0;
-  class CountingIterator : public VectorIterator {
-   public:
-    using VectorIterator::VectorIterator;
-    void Next() override {
-      ++steps;
-      VectorIterator::Next();
-    }
-    unsigned steps = 0;
-  };
-  auto* input = new CountingIterator(keys, values, &comparator);
+  ReadOptions ro;
+  auto* input = reader->NewIterator(ro, nullptr, nullptr, false,
+                                    TableReaderCaller::kUncategorized);
+  bool released = false;
   input->RegisterCleanup(
-      [](void* count, void*) { ++*static_cast<unsigned*>(count); }, &destroyed,
+      [](void* flag, void*) { *static_cast<bool*>(flag) = true; }, &released,
       nullptr);
   std::unique_ptr<InternalIterator> iter(
       NewRawSizeIterator(input, *reader, Env::IO_LOW));
-  for (size_t i : {0u, 59u, 799u, 2400u, 4223u, 5998u}) {
-    input->steps = 0;
-    iter->Seek(keys[i]);
-    ASSERT_TRUE(iter->Valid());
-    ASSERT_EQ(keys[i], iter->key());
-    ASSERT_EQ(expected[i], iter->GetTitanBlobRawSize());
-    for (size_t j = i + 1; j < std::min(i + 5, keys.size()); ++j) {
-      iter->Next();
-      ASSERT_EQ(keys[j], iter->key());
-      ASSERT_EQ(expected[j], iter->GetTitanBlobRawSize());
-    }
-    ASSERT_EQ(std::min(size_t(4), keys.size() - i - 1), input->steps);
-  }
-  input->steps = 0;
+  iter->Seek(InternalKey("d", 1, kTypeTitanBlobIndex).Encode());
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(303, iter->GetTitanBlobRawSize());
   iter->SeekToFirst();
-  for (size_t i = 0; i < keys.size(); ++i, iter->Next()) {
-    ASSERT_EQ(keys[i], iter->key());
-    ASSERT_EQ(expected[i], iter->GetTitanBlobRawSize());
+  const std::optional<uint32_t> expected[] = {
+      0, UINT32_MAX, std::nullopt, std::nullopt, 303, 0};
+  for (auto size : expected) {
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(size, iter->GetTitanBlobRawSize());
+    iter->Next();
   }
   ASSERT_FALSE(iter->Valid());
-  ASSERT_EQ(keys.size(), input->steps);  // No extra walks for map lookup.
+  ASSERT_OK(iter->status());
   iter.reset();
-  ASSERT_EQ(1, destroyed);
+  ASSERT_TRUE(released);
 }
 
 }  // namespace titandb

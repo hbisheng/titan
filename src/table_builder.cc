@@ -25,11 +25,11 @@ TitanTableBuilder::NewCachedRecordContext(const ParsedInternalKey& ikey,
 }
 
 void TitanTableBuilder::Add(const Slice& key, const Slice& value) {
-  AddImpl(key, value, kUnknownBlobRawSize);
+  AddImpl(key, value, std::nullopt);
 }
 
 void TitanTableBuilder::AddImpl(const Slice& key, const Slice& value,
-                                uint64_t raw_size) {
+                                std::optional<uint32_t> raw_size) {
   if (!ok()) return;
 
   ParsedInternalKey ikey;
@@ -122,10 +122,11 @@ void TitanTableBuilder::AddImpl(const Slice& key, const Slice& value,
 
 void TitanTableBuilder::AddBase(const Slice& key,
                                 const ParsedInternalKey& parsedKey,
-                                const Slice& value, uint64_t raw_size) {
+                                const Slice& value,
+                                std::optional<uint32_t> raw_size) {
   if (cf_options_.enable_blob_raw_size &&
-      parsedKey.type == kTypeTitanBlobIndex && ok()) {
-    raw_size = ResolveRawSize(value, raw_size);
+      parsedKey.type == kTypeTitanBlobIndex && !raw_size && ok()) {
+    raw_size = ResolveRawSize(parsedKey.user_key, value);
   }
   // "parsedKey" was parsed from "key" (i.e., an internal key).
   if (builder_unbuffered()) {
@@ -142,18 +143,30 @@ void TitanTableBuilder::AddBase(const Slice& key,
   }
 }
 
-uint64_t TitanTableBuilder::ResolveRawSize(const Slice& value,
-                                           uint64_t raw_size) {
-  // Reuse input-SST metadata first, then GC's size cache. If neither has
-  // the length, read the blob value to backfill it.
-  if (raw_size != kUnknownBlobRawSize) return raw_size;
-  if (!blob_storage_) return kUnknownBlobRawSize;
+std::optional<uint32_t> TitanTableBuilder::ResolveRawSize(const Slice& user_key,
+                                                          const Slice& value) {
+  if (!blob_storage_) return std::nullopt;
   uint64_t size;
   const auto& cache = blob_storage_->raw_size_cache();
-  if (cache && cache->Get(value, &size)) return size;
+  if (cache && cache->Get(value, &size)) return ToBlobRawSize(size);
+
+  // A range compaction also rewrites keys outside its requested bounds.
+  // Keep their known sizes, but never read their blobs for this repair.
+  if (backfill_range_) {
+    const auto* cmp = cf_options_.comparator;
+    if (cmp->Compare(user_key, backfill_range_->begin) < 0 ||
+        cmp->Compare(user_key, backfill_range_->end) >= 0)
+      return std::nullopt;
+  }
+
+  bool limited;
+  if (!blob_storage_->AllowRawSizeBackfill(backfill_range_ != nullptr,
+                                           &limited))
+    return std::nullopt;
+
   BlobIndex index;
   Slice copy = value;
-  if (!index.DecodeFrom(&copy).ok()) return kUnknownBlobRawSize;
+  if (!index.DecodeFrom(&copy).ok()) return std::nullopt;
   BlobRecord record;
   OwnedSlice buffer;
   TEST_SYNC_POINT("TitanTableBuilder::ResolveRawSize:ReadBlob");
@@ -168,14 +181,18 @@ uint64_t TitanTableBuilder::ResolveRawSize(const Slice& value,
     s = blob_storage_->NewPrefetcher(index.file_number, &backfill_prefetcher_);
   }
   if (s.ok()) {
+    // A real priority also disables speculative prefetch under a read budget.
+    const auto priority = limited && backfill_priority_ == Env::IO_TOTAL
+                              ? Env::IO_LOW
+                              : backfill_priority_;
     s = backfill_prefetcher_->Get(ReadOptions(), index.blob_handle, &record,
-                                  &buffer, backfill_priority_);
+                                  &buffer, priority);
   }
   UpdateIOBytes(prev_read, prev_written, &io_bytes_read_, &io_bytes_written_);
   TEST_SYNC_POINT_CALLBACK("TitanTableBuilder::ResolveRawSize:Result", &s);
   if (s.ok()) {
     bytes_read_ += record.size();
-    return record.value.size();
+    return ToBlobRawSize(record.value.size());
   }
   RecordTick(statistics(stats_), TITAN_BLOB_RAW_SIZE_BACKFILL_READ_FAILURES);
   // Size reads are auxiliary: preserve the index so statistics collection
@@ -189,15 +206,13 @@ uint64_t TitanTableBuilder::ResolveRawSize(const Slice& value,
                    cf_id_, index.file_number, s.ToString().c_str());
     raw_size_read_error_logged_ = true;
   }
-  return kUnknownBlobRawSize;
+  return std::nullopt;
 }
 
 void TitanTableBuilder::AddWithRawSize(const Slice& key, const Slice& value,
-                                       uint64_t raw_size) {
-  if (cf_options_.enable_blob_raw_size) {
-    // Feed both Titan's meta block and TiKV's range index. Forward unknown
-    // as Some(MAX) so the range collector uses the encoded blob length.
-    base_builder_->AddWithTitanBlobRawSize(key, value, raw_size);
+                                       std::optional<uint32_t> raw_size) {
+  if (cf_options_.enable_blob_raw_size && raw_size) {
+    base_builder_->AddWithTitanBlobRawSize(key, value, *raw_size);
   } else {
     base_builder_->Add(key, value);
   }
