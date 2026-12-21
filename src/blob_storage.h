@@ -66,7 +66,7 @@ class BlobStorage {
   }
 
   // All active builders consult the same policy, including after SetOptions.
-  bool AllowRawSizeBackfill(bool in_debug_range, bool* limited) const;
+  bool AllowRawSizeBackfill(bool manual_backfill, bool* limited) const;
 
   Cache* blob_cache() { return blob_cache_.get(); }
 

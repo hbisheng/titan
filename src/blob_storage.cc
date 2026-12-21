@@ -26,12 +26,12 @@ void BlobStorage::UpdateBackfill(const MutableTitanCFOptions& options) {
   if (old && old->limiter) old->limiter->SetBytesPerSecond(1000000000);
 }
 
-bool BlobStorage::AllowRawSizeBackfill(bool in_debug_range,
+bool BlobStorage::AllowRawSizeBackfill(bool manual_backfill,
                                        bool* limited) const {
   for (;;) {
     auto policy = std::atomic_load(&backfill_);
     if (!policy ||
-        (policy->mode == BlobRawSizeBackfillMode::kManual && !in_debug_range))
+        (policy->mode == BlobRawSizeBackfillMode::kManual && !manual_backfill))
       return false;
     *limited = policy->limiter != nullptr;
     if (!*limited) return true;

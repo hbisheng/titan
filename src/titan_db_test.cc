@@ -2434,12 +2434,12 @@ class RawSizeTest : public TitanDBTest {
   std::atomic<uint64_t> reads_{0};
 };
 
-TEST_F(RawSizeTest, ScopedBackfill) {
+TEST_F(RawSizeTest, ManualBackfill) {
   options_.blob_raw_size_backfill_mode = BlobRawSizeBackfillMode::kOff;
   OpenLegacySSTs(/*bottommost=*/true);
   CompactRangeOptions repair;
   repair.bottommost_level_compaction = BottommostLevelCompaction::kForce;
-  repair.titan_debug_compaction = true;
+  repair.titan_manual_backfill = true;
   const auto first = GenKey(30), limit = GenKey(33);
   const Slice begin(first), end(limit);
 
@@ -2453,19 +2453,24 @@ TEST_F(RawSizeTest, ScopedBackfill) {
   ASSERT_OK(db_->SetOptions({{"blob_raw_size_backfill_mode", "manual"}}));
   CompactAll();
   ASSERT_EQ(0, reads_);
-  // The same SST covers all 96 keys. Only keys 30, 31 and 32 need reads.
+  // The requested three keys share one SST with 92 other missing lengths.
+  // Key 95 already has its length from flush.
   ASSERT_OK(db_->CompactRange(repair, &begin, &end));
-  ASSERT_EQ(3, reads_);
-  ASSERT_EQ(std::vector<uint64_t>({1054, 1055, 1056, 1119}), Sizes());
+  ASSERT_EQ(95, reads_);
+  CheckSingleOutput();
   ASSERT_OK(db_->CompactRange(repair, &begin, &end));
   CompactAll();
-  ASSERT_EQ(3, reads_);
+  ASSERT_EQ(95, reads_);
+}
 
+TEST_F(RawSizeTest, AutoBackfillRate) {
+  options_.blob_raw_size_backfill_mode = BlobRawSizeBackfillMode::kManual;
+  OpenLegacySSTs(/*bottommost=*/true);
   ASSERT_OK(db_->SetOptions({{"blob_raw_size_backfill_mode", "auto"},
                              {"blob_raw_size_backfill_rate", "100"}}));
   const auto start = env_->NowMicros();
   CompactAll();
-  ASSERT_EQ(95, reads_);
+  ASSERT_EQ(96, reads_);
   ASSERT_GE(env_->NowMicros() - start, 700000);
   CheckSingleOutput();
 }

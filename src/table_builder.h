@@ -14,14 +14,13 @@ namespace titandb {
 
 class TitanTableBuilder : public TableBuilder {
  public:
-  TitanTableBuilder(
-      uint32_t cf_id, const TitanDBOptions& db_options,
-      const TitanCFOptions& cf_options,
-      std::unique_ptr<TableBuilder> base_builder,
-      std::shared_ptr<BlobFileManager> blob_manager,
-      std::shared_ptr<BlobStorage> blob_storage, TitanStats* stats,
-      int merge_level, int target_level, Env::IOPriority backfill_priority,
-      std::shared_ptr<const TitanBlobBackfillRange> backfill_range)
+  TitanTableBuilder(uint32_t cf_id, const TitanDBOptions& db_options,
+                    const TitanCFOptions& cf_options,
+                    std::unique_ptr<TableBuilder> base_builder,
+                    std::shared_ptr<BlobFileManager> blob_manager,
+                    std::shared_ptr<BlobStorage> blob_storage,
+                    TitanStats* stats, int merge_level, int target_level,
+                    Env::IOPriority backfill_priority, bool manual_backfill)
       : cf_id_(cf_id),
         db_options_(db_options),
         cf_options_(cf_options),
@@ -30,7 +29,7 @@ class TitanTableBuilder : public TableBuilder {
         blob_storage_(std::move(blob_storage)),
         stats_(stats),
         backfill_priority_(backfill_priority),
-        backfill_range_(std::move(backfill_range)),
+        manual_backfill_(manual_backfill),
         target_level_(target_level),
         merge_level_(merge_level) {}
 
@@ -97,8 +96,7 @@ class TitanTableBuilder : public TableBuilder {
   void AddBase(const Slice& key, const ParsedInternalKey& parsedKey,
                const Slice& value, std::optional<uint32_t> raw_size);
 
-  std::optional<uint32_t> ResolveRawSize(const Slice& user_key,
-                                         const Slice& value);
+  std::optional<uint32_t> ResolveRawSize(const Slice& value);
   void AddWithRawSize(const Slice& key, const Slice& value,
                       std::optional<uint32_t> raw_size);
 
@@ -123,7 +121,7 @@ class TitanTableBuilder : public TableBuilder {
       input_file_prefetchers_;
   TitanStats* stats_;
   const Env::IOPriority backfill_priority_;
-  const std::shared_ptr<const TitanBlobBackfillRange> backfill_range_;
+  const bool manual_backfill_;
 
   // target level in LSM-Tree for generated SSTs and blob files
   int target_level_;

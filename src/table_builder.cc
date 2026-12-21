@@ -126,7 +126,7 @@ void TitanTableBuilder::AddBase(const Slice& key,
                                 std::optional<uint32_t> raw_size) {
   if (cf_options_.enable_blob_raw_size &&
       parsedKey.type == kTypeTitanBlobIndex && !raw_size && ok()) {
-    raw_size = ResolveRawSize(parsedKey.user_key, value);
+    raw_size = ResolveRawSize(value);
   }
   // "parsedKey" was parsed from "key" (i.e., an internal key).
   if (builder_unbuffered()) {
@@ -143,25 +143,14 @@ void TitanTableBuilder::AddBase(const Slice& key,
   }
 }
 
-std::optional<uint32_t> TitanTableBuilder::ResolveRawSize(const Slice& user_key,
-                                                          const Slice& value) {
+std::optional<uint32_t> TitanTableBuilder::ResolveRawSize(const Slice& value) {
   if (!blob_storage_) return std::nullopt;
   uint64_t size;
   const auto& cache = blob_storage_->raw_size_cache();
   if (cache && cache->Get(value, &size)) return ToBlobRawSize(size);
 
-  // A range compaction also rewrites keys outside its requested bounds.
-  // Keep their known sizes, but never read their blobs for this repair.
-  if (backfill_range_) {
-    const auto* cmp = cf_options_.comparator;
-    if (cmp->Compare(user_key, backfill_range_->begin) < 0 ||
-        cmp->Compare(user_key, backfill_range_->end) >= 0)
-      return std::nullopt;
-  }
-
   bool limited;
-  if (!blob_storage_->AllowRawSizeBackfill(backfill_range_ != nullptr,
-                                           &limited))
+  if (!blob_storage_->AllowRawSizeBackfill(manual_backfill_, &limited))
     return std::nullopt;
 
   BlobIndex index;
