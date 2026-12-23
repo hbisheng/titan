@@ -1,9 +1,12 @@
 #pragma once
 
+#include <map>
+#include <mutex>
 #include <optional>
+#include <vector>
 
-#include "rocksdb/cache.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/types.h"
 
 namespace rocksdb {
 namespace titandb {
@@ -23,18 +26,36 @@ std::string EncodeBlobRawSizeBlock(std::string entries);
 // An empty result leaves the sizes unknown for backfill.
 std::string DecodeBlobRawSizeBlock(Slice block, uint64_t num_entries);
 
-// GC has the original value but writes only a BlobIndex to the
-// WAL/memtable. Pass its length to flush through this bounded per-CF cache.
-// Keys are encoded BlobIndices with immutable physical addresses, so entries
-// need no memtable/snapshot lifetime tracking. Cache misses are backfilled
-// during normal flush or compaction; early recovery flush leaves them unknown.
+// GC writes only the new BlobIndex to the WAL and memtable. Keep its length
+// until flush, subject to a per-CF soft limit on the entry arrays.
 class BlobRawSizeCache {
  public:
-  BlobRawSizeCache() : cache(NewLRUCache(8 << 20)) {}
-  void Put(const Slice& index, uint64_t size);
-  bool Get(const Slice& index, uint64_t* size);
-  // Bounded GC-to-flush cache. Eviction only causes a blob read.
-  const std::shared_ptr<Cache> cache;
+  struct Entry {
+    uint64_t offset;
+    uint32_t size;
+  };
+  using Batch = std::map<uint64_t, std::vector<Entry>>;
+
+  explicit BlobRawSizeCache(size_t limit_bytes = 256ULL << 20)
+      : limit_bytes_(limit_bytes) {}
+
+  // Move the entries into the cache, keeping the file numbers for FinishJob.
+  void BeginJob(Batch& batch);
+  // Returns the number of entries evicted before flush.
+  size_t FinishJob(const Batch& batch, SequenceNumber last_write);
+  std::optional<uint32_t> Get(Slice encoded);
+  void OnFlushCompleted(SequenceNumber seq);
+
+ private:
+  size_t EraseOldest();
+
+  std::mutex mutex_;
+  Batch files_;
+  // Only finished jobs can be evicted. Files in one job share a sequence.
+  std::multimap<SequenceNumber, uint64_t> finished_files_;
+  const size_t limit_bytes_;
+  size_t bytes_ = 0;
+  SequenceNumber flushed_ = 0;
 };
 
 }  // namespace titandb

@@ -7,7 +7,6 @@
 #include <cinttypes>
 
 #include "monitoring/statistics_impl.h"
-
 #include "titan_logging.h"
 
 namespace rocksdb {
@@ -25,7 +24,14 @@ TitanTableBuilder::NewCachedRecordContext(const ParsedInternalKey& ikey,
 }
 
 void TitanTableBuilder::Add(const Slice& key, const Slice& value) {
-  AddImpl(key, value, std::nullopt);
+  if (!recovery_cache_) return AddImpl(key, value, std::nullopt);
+
+  // WAL replay must not create or relocate blobs before the manifest opens.
+  if (ExtractValueType(key) == kTypeTitanBlobIndex && ok()) {
+    AddWithRawSize(key, value, ResolveRawSize(value));
+  } else {
+    base_builder_->Add(key, value);
+  }
 }
 
 void TitanTableBuilder::AddImpl(const Slice& key, const Slice& value,
@@ -144,13 +150,17 @@ void TitanTableBuilder::AddBase(const Slice& key,
 }
 
 std::optional<uint32_t> TitanTableBuilder::ResolveRawSize(const Slice& value) {
-  if (!blob_storage_) return std::nullopt;
-  uint64_t size;
-  const auto& cache = blob_storage_->raw_size_cache();
-  if (cache && cache->Get(value, &size)) return ToBlobRawSize(size);
+  if (!blob_storage_ && !recovery_cache_) return std::nullopt;
+  if (raw_size_source_ == RawSizeSource::kNone) return std::nullopt;
+  if (raw_size_source_ == RawSizeSource::kGCCache) {
+    const auto& cache = blob_storage_->raw_size_cache();
+    return cache ? cache->Get(value) : std::nullopt;
+  }
 
-  bool limited;
-  if (!blob_storage_->AllowRawSizeBackfill(manual_backfill_, &limited))
+  // Recovery skips the compaction budget but still honors RocksDB's read limit.
+  bool limited = false;
+  if (raw_size_source_ == RawSizeSource::kCompaction &&
+      !blob_storage_->AllowRawSizeBackfill(manual_backfill_, &limited))
     return std::nullopt;
 
   BlobIndex index;
@@ -167,7 +177,10 @@ std::optional<uint32_t> TitanTableBuilder::ResolveRawSize(const Slice& value) {
     // Release the previous reader before opening the next file.
     backfill_prefetcher_.reset();
     backfill_file_number_ = index.file_number;
-    s = blob_storage_->NewPrefetcher(index.file_number, &backfill_prefetcher_);
+    s = recovery_cache_ ? recovery_cache_->NewPrefetcher(index.file_number,
+                                                         &backfill_prefetcher_)
+                        : blob_storage_->NewPrefetcher(index.file_number,
+                                                       &backfill_prefetcher_);
   }
   if (s.ok()) {
     // A real priority also disables speculative prefetch under a read budget.
@@ -352,6 +365,7 @@ Status TitanTableBuilder::status() const {
 }
 
 Status TitanTableBuilder::Finish() {
+  if (recovery_cache_) return base_builder_->Finish();
   FinishBlobFile();
   // `FinishBlobFile()` may transform its state from `kBuffered` to
   // `kUnbuffered`, in this case, the relative blob handles will be updated, so

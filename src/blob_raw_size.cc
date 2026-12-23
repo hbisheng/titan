@@ -1,10 +1,12 @@
 #include "blob_raw_size.h"
 
+#include <algorithm>
+
 #ifdef ZSTD
 #include <zstd.h>
 #endif
 
-#include "rocksdb/advanced_cache.h"
+#include "blob_format.h"
 #include "util.h"
 
 namespace rocksdb {
@@ -57,17 +59,68 @@ std::string DecodeBlobRawSizeBlock(Slice block, uint64_t num_entries) {
   return {};
 }
 
-void BlobRawSizeCache::Put(const Slice& index, uint64_t size) {
-  static const Cache::CacheItemHelper helper(CacheEntryRole::kMisc,
-                                             &DeleteCacheValue<uint64_t>);
-  cache->Insert(index, new uint64_t(size), &helper, sizeof(uint64_t));
+void BlobRawSizeCache::BeginJob(Batch& batch) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (auto& [number, entries] : batch) {
+    bytes_ += entries.capacity() * sizeof(Entry);
+    files_.emplace(number, std::move(entries));
+  }
 }
-bool BlobRawSizeCache::Get(const Slice& index, uint64_t* size) {
-  auto* handle = cache->Lookup(index);
-  if (!handle) return false;
-  *size = *static_cast<uint64_t*>(cache->Value(handle));
-  cache->Release(handle);
-  return true;
+
+size_t BlobRawSizeCache::FinishJob(const Batch& batch,
+                                   SequenceNumber last_write) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto& file : batch) {
+    finished_files_.emplace(last_write, file.first);
+  }
+  // A flush may already cover the whole job. Zero means no write succeeded.
+  size_t evicted = 0;
+  while (!finished_files_.empty()) {
+    if (finished_files_.begin()->first <= flushed_) {
+      EraseOldest();
+    } else if (bytes_ > limit_bytes_) {
+      evicted += EraseOldest();
+    } else {
+      break;
+    }
+  }
+  return evicted;
+}
+
+size_t BlobRawSizeCache::EraseOldest() {
+  auto oldest = finished_files_.begin();
+  auto file = files_.find(oldest->second);
+  size_t count = file->second.size();
+  bytes_ -= file->second.capacity() * sizeof(Entry);
+  files_.erase(file);
+  finished_files_.erase(oldest);
+  return count;
+}
+
+std::optional<uint32_t> BlobRawSizeCache::Get(Slice encoded) {
+  BlobIndex index;
+  if (!index.DecodeFrom(&encoded).ok()) return std::nullopt;
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = files_.find(index.file_number);
+  if (it == files_.end()) return std::nullopt;
+  const auto& entries = it->second;
+  auto offset = index.blob_handle.offset;
+  auto entry = std::lower_bound(
+      entries.begin(), entries.end(), offset,
+      [](const Entry& e, uint64_t target) { return e.offset < target; });
+  if (entry == entries.end() || entry->offset != offset) return std::nullopt;
+  return entry->size;
+}
+
+void BlobRawSizeCache::OnFlushCompleted(SequenceNumber seq) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  // RocksDB installs a CF's flushed memtables in order. Notifications may
+  // arrive out of order. A dropped entry can delay retirement until next flush.
+  flushed_ = std::max(flushed_, seq);
+  while (!finished_files_.empty() &&
+         finished_files_.begin()->first <= flushed_) {
+    EraseOldest();
+  }
 }
 
 }  // namespace titandb

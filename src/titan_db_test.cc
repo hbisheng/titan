@@ -2255,9 +2255,8 @@ class RawSizeTest : public TitanDBTest {
     options_.avoid_flush_during_shutdown = true;
     options_.avoid_flush_during_recovery = true;
     options_.purge_obsolete_files_period_sec = 0;
-    SyncPoint::GetInstance()->SetCallBack(
-        "TitanTableBuilder::ResolveRawSize:ReadBlob", [&](void*) { ++reads_; });
-    SyncPoint::GetInstance()->EnableProcessing();
+    sync_->SetCallBack(kBackfillRead, [&](void*) { ++reads_; });
+    sync_->EnableProcessing();
   }
   void EnableBlobDictionaryIfSupported() {
 #if ZSTD_VERSION_NUMBER >= 10103
@@ -2271,19 +2270,23 @@ class RawSizeTest : public TitanDBTest {
     options_.rate_limiter.reset(NewGenericRateLimiter(
         64 << 20, 10000, 10, RateLimiter::Mode::kReadsOnly));
   }
-  void Seed() {
-    for (int batch = 0; batch < 3; ++batch) {
-      for (int i = batch * 32; i < (batch + 1) * 32; ++i) {
-        ASSERT_OK(db_->Put(WriteOptions(), GenKey(i), Value(i)));
-      }
-      Flush();
+  void FlushValues(int first, int limit, int step = 1) {
+    for (int i = first; i < limit; i += step) {
+      ASSERT_OK(db_->Put(WriteOptions(), GenKey(i), Value(i)));
     }
+    Flush();
+  }
+  void Seed() {
+    for (int i = 0; i < 96; i += 32) FlushValues(i, i + 32);
+  }
+  void OpenAndSeed() {
+    Open();
+    Seed();
   }
   std::string Value(int i) { return std::string(1024 + i, 'a' + i % 20); }
   void OpenLegacySSTs(bool bottommost = false) {
     options_.enable_blob_raw_size = false;
-    Open();
-    Seed();
+    OpenAndSeed();
     if (bottommost) CompactAll();
     options_.enable_blob_raw_size = true;
     Reopen();
@@ -2299,20 +2302,35 @@ class RawSizeTest : public TitanDBTest {
     return options_.statistics->getTickerCount(
         TITAN_BLOB_RAW_SIZE_BACKFILL_READ_FAILURES);
   }
-  void VerifyLive() {
-    for (int i = 0; i < 96; ++i) {
-      std::string value;
-      ASSERT_OK(db_->Get(ReadOptions(), GenKey(i), &value));
-      ASSERT_EQ(Value(i), value);
-    }
+  void VerifyValue(const Slice& key, const std::string& expected) {
+    std::string value;
+    ASSERT_OK(db_->Get(ReadOptions(), key, &value));
+    ASSERT_EQ(expected, value) << key.ToString();
   }
-  Status CompactFiles() {
+  void VerifyLive() {
+    for (int i = 0; i < 96; ++i) VerifyValue(GenKey(i), Value(i));
+  }
+  Status CompactFiles(int level = 6) {
     TablePropertiesCollection tables;
     auto s = db_->GetPropertiesOfAllTables(&tables);
     if (!s.ok()) return s;
     std::vector<std::string> files;
     for (const auto& table : tables) files.push_back(table.first);
-    return db_->CompactFiles(CompactionOptions(), files, 6);
+    return db_->CompactFiles(CompactionOptions(), files, level);
+  }
+  std::string LargeValue() { return std::string(70000, 'z'); }
+  void AddLargeBlobAndCompact() {
+    ASSERT_OK(db_->Put(WriteOptions(), "zz", LargeValue()));
+    Flush();
+    ASSERT_OK(CompactFiles());
+  }
+  Status CompactWithCorruptBlobReads() {
+    const char* point = "BlobDecoder::DecodeRecord";
+    sync_->SetCallBack(point,
+                       [](void* crc) { ++*static_cast<uint32_t*>(crc); });
+    auto status = CompactFiles();
+    sync_->ClearCallBack(point);
+    return status;
   }
   // Compare each hint with the blob at that exact address. Sorting lengths
   // alone would miss a swap, including between two versions of the same key.
@@ -2339,7 +2357,7 @@ class RawSizeTest : public TitanDBTest {
     ASSERT_OK(iter->status());
   }
   void ReadSizes(const std::string& path, std::vector<uint64_t>* sizes,
-                 bool verify_addresses = false) {
+                 bool verify_addresses) {
     std::unique_ptr<RandomAccessFileReader> file;
     ASSERT_OK(RandomAccessFileReader::Create(env_->GetFileSystem(), path,
                                              FileOptions(), &file, nullptr));
@@ -2364,11 +2382,13 @@ class RawSizeTest : public TitanDBTest {
           DecodeFixed32(entries.data() + i + 2 * sizeof(uint64_t)));
     }
   }
-  std::vector<uint64_t> Sizes(bool verify_addresses = false) {
+  std::vector<uint64_t> Sizes(bool verify_addresses = false,
+                              const TablePropertiesCollection& skip = {}) {
     TablePropertiesCollection tables;
     EXPECT_OK(db_->GetPropertiesOfAllTables(&tables));
     std::vector<uint64_t> sizes;
     for (const auto& table : tables) {
+      if (skip.count(table.first)) continue;
       ReadSizes(table.first, &sizes, verify_addresses);
     }
     std::sort(sizes.begin(), sizes.end());
@@ -2393,6 +2413,12 @@ class RawSizeTest : public TitanDBTest {
                            Value(batch * 32 + i)));
       Flush();
     }
+    if (!before_builder) {
+      // Trigger L1 -> L2 and change compression to prevent a trivial move.
+      CompactAll(cf_handles_[0], 1);
+      options_.max_bytes_for_level_base = 1;
+      options_.compression_per_level = {kNoCompression, kNoCompression, kZSTD};
+    }
     options_.enable_blob_raw_size = true;
     options_.level_merge = before_builder;
     options_.level_compaction_dynamic_level_bytes = before_builder;
@@ -2408,8 +2434,8 @@ class RawSizeTest : public TitanDBTest {
     const char* point = before_builder
                             ? "BlockBasedTableBuilder::BlockBasedTableBuilder:"
                               "PreSetupBaseCacheKey"
-                            : "TitanTableBuilder::ResolveRawSize:ReadBlob";
-    SyncPoint::GetInstance()->SetCallBack(point, [&](void*) {
+                            : kBackfillRead;
+    sync_->SetCallBack(point, [&](void*) {
       if (paused.exchange(true)) return;
       ready.set_value();
       proceed.wait();
@@ -2423,7 +2449,7 @@ class RawSizeTest : public TitanDBTest {
     resume.set_value();
     auto compact =
         static_cast<rocksdb::DBImpl*>(db_->GetRootDB())->TEST_WaitForCompact();
-    SyncPoint::GetInstance()->ClearCallBack(point);
+    sync_->ClearCallBack(point);
     ASSERT_EQ(std::future_status::ready, state);
     ASSERT_EQ(!before_builder, storage_alive);
     ASSERT_OK(advance);
@@ -2431,6 +2457,11 @@ class RawSizeTest : public TitanDBTest {
     ASSERT_TRUE(compact.ok() || compact.IsColumnFamilyDropped())
         << compact.ToString();
   }
+  static constexpr auto kBackfillRead =
+      "TitanTableBuilder::ResolveRawSize:ReadBlob";
+  static constexpr auto kBackfillResult =
+      "TitanTableBuilder::ResolveRawSize:Result";
+  SyncPoint* const sync_ = SyncPoint::GetInstance();
   std::atomic<uint64_t> reads_{0};
 };
 
@@ -2444,8 +2475,7 @@ TEST_F(RawSizeTest, ManualBackfill) {
   const Slice begin(first), end(limit);
 
   ASSERT_OK(db_->CompactRange(repair, &begin, &end));
-  ASSERT_OK(db_->Put(WriteOptions(), GenKey(95), Value(95)));
-  Flush();
+  FlushValues(95, 96);
   CompactAll();  // Ordinary manual compaction also rewrites the legacy keys.
   ASSERT_EQ(std::vector<uint64_t>({1119}), Sizes());
   ASSERT_EQ(0, reads_);
@@ -2461,6 +2491,17 @@ TEST_F(RawSizeTest, ManualBackfill) {
   ASSERT_OK(db_->CompactRange(repair, &begin, &end));
   CompactAll();
   ASSERT_EQ(95, reads_);
+}
+
+TEST_F(RawSizeTest, AutoBackfillSkipsL0) {
+  OpenLegacySSTs();
+  FlushValues(95, 96);
+  ASSERT_OK(CompactFiles(1));
+  ASSERT_EQ(0, reads_);
+  ASSERT_EQ(std::vector<uint64_t>({1119}), Sizes());
+  ASSERT_OK(CompactFiles(2));
+  ASSERT_EQ(95, reads_);
+  CheckSingleOutput();
 }
 
 TEST_F(RawSizeTest, AutoBackfillRate) {
@@ -2488,13 +2529,13 @@ TEST_F(RawSizeTest, StopQueuedBackfill) {
   auto ready = queued.get_future();
   int waiting = 0;
   const char* point = "GenericRateLimiter::Request:PostEnqueueRequest";
-  SyncPoint::GetInstance()->SetCallBack(point, [&](void*) {
+  sync_->SetCallBack(point, [&](void*) {
     if (++waiting == 2) queued.set_value();
   });
   auto first = std::async(std::launch::async, request);
   auto second = std::async(std::launch::async, request);
   EXPECT_EQ(std::future_status::ready, ready.wait_for(std::chrono::seconds(5)));
-  SyncPoint::GetInstance()->ClearCallBack(point);
+  sync_->ClearCallBack(point);
   ASSERT_OK(db_->SetOptions({{"blob_raw_size_backfill_mode", "off"}}));
   EXPECT_FALSE(first.get());
   EXPECT_FALSE(second.get());
@@ -2506,12 +2547,11 @@ TEST_F(RawSizeTest, StopBackfillDuringCompaction) {
                   .IsInvalidArgument());
   ASSERT_TRUE(db_->SetOptions({{"blob_raw_size_backfill_rate", "-1"}})
                   .IsInvalidArgument());
-  SyncPoint::GetInstance()->SetCallBack(
-      "TitanTableBuilder::ResolveRawSize:ReadBlob", [&](void*) {
-        if (++reads_ == 3) {
-          ASSERT_OK(db_->SetOptions({{"blob_raw_size_backfill_mode", "off"}}));
-        }
-      });
+  sync_->SetCallBack(kBackfillRead, [&](void*) {
+    if (++reads_ == 3) {
+      ASSERT_OK(db_->SetOptions({{"blob_raw_size_backfill_mode", "off"}}));
+    }
+  });
   CompactAll();
   ASSERT_EQ(3, reads_);
   ASSERT_EQ(3, Sizes().size());
@@ -2520,8 +2560,7 @@ TEST_F(RawSizeTest, StopBackfillDuringCompaction) {
 
 TEST_F(RawSizeTest, FlushAndCompactionReuse) {
   EnableBlobDictionaryIfSupported();
-  Open();
-  Seed();
+  OpenAndSeed();
   ASSERT_EQ(0, reads_);
   CompactAll();
   CheckSingleOutput();
@@ -2537,14 +2576,13 @@ TEST_F(RawSizeTest, FlushAndCompactionReuse) {
 }
 
 TEST_F(RawSizeTest, ReadBlockOnlyForRetainedBlobs) {
-  Open();
-  Seed();
+  OpenAndSeed();
   CompactAll();
   CheckSingleOutput();
 
   std::atomic<unsigned> loads{0};
-  SyncPoint::GetInstance()->SetCallBack(
-      "BlockBasedTable::ReadTitanBlobRawSizes", [&](void*) { ++loads; });
+  sync_->SetCallBack("BlockBasedTable::ReadTitanBlobRawSizes",
+                     [&](void*) { ++loads; });
   Reopen();  // Includes GC initialization.
   TablePropertiesCollection tables;
   ASSERT_OK(db_->GetPropertiesOfAllTables(&tables));
@@ -2561,16 +2599,14 @@ TEST_F(RawSizeTest, ReadBlockOnlyForRetainedBlobs) {
   Flush();
   CompactAll();
   ASSERT_EQ(1, loads);  // No BlobIndex survived this compaction.
-  SyncPoint::GetInstance()->ClearCallBack(
-      "BlockBasedTable::ReadTitanBlobRawSizes");
+  sync_->ClearCallBack("BlockBasedTable::ReadTitanBlobRawSizes");
 }
 
 TEST_F(RawSizeTest, LevelMergeAndFallbackKeepSizes) {
   options_.level_merge = true;
   options_.level_compaction_dynamic_level_bytes = true;
   EnableBlobDictionaryIfSupported();
-  Open();
-  Seed();
+  OpenAndSeed();
   CompactAll();
   CheckSingleOutput();
   ASSERT_GT(options_.statistics->getTickerCount(TITAN_GC_NUM_KEYS_RELOCATED),
@@ -2607,58 +2643,120 @@ TEST_F(RawSizeTest, LegacyBackfillAndDowngrade) {
   ASSERT_EQ(96, reads_);
 }
 
-TEST_F(RawSizeTest, GCCacheHitEvictionAndWALRecovery) {
+TEST(BlobRawSizeCacheTest, FlushDuringGCJob) {
+  BlobRawSizeCache cache;
+  std::string a, b;
+  BlobIndex{7, {10, 100}}.EncodeTo(&a);
+  BlobIndex{8, {20, 200}}.EncodeTo(&b);
+  BlobRawSizeCache::Batch job{{7, {{10, 1000}}}, {8, {{20, 2000}}}};
+  cache.BeginJob(job);
+  // The first memtable flushes while GC is still writing the second.
+  cache.OnFlushCompleted(10);
+  ASSERT_EQ(1000, cache.Get(a));
+  ASSERT_EQ(2000, cache.Get(b));
+  cache.FinishJob(job, 11);
+  ASSERT_EQ(2000, cache.Get(b));
+  cache.OnFlushCompleted(11);
+  ASSERT_FALSE(cache.Get(a));
+  ASSERT_FALSE(cache.Get(b));
+
+  // The flush notification can arrive before the job reports its last write.
+  BlobRawSizeCache::Batch next{{8, {{20, 2000}}}};
+  cache.BeginJob(next);
+  cache.OnFlushCompleted(12);
+  cache.FinishJob(next, 12);
+  ASSERT_FALSE(cache.Get(b));
+}
+
+TEST(BlobRawSizeCacheTest, EvictOldestFinishedFile) {
+  using Batch = BlobRawSizeCache::Batch;
+  Batch old{{9, {{10, 1000}, {110, 2000}}}}, recent{{7, {{10, 3000}}}};
+  Batch active{{8, {{10, 4000}}}};
+  BlobRawSizeCache cache(3 * sizeof(BlobRawSizeCache::Entry));
+  std::string a, b, c;
+  BlobIndex{9, {10, 100}}.EncodeTo(&a);
+  BlobIndex{7, {10, 100}}.EncodeTo(&b);
+  BlobIndex{8, {10, 100}}.EncodeTo(&c);
+
+  cache.BeginJob(old);
+  cache.BeginJob(recent);
+  ASSERT_EQ(0, cache.FinishJob(recent, 20));
+  cache.BeginJob(active);
+  // An older job finishes late. Evict by sequence, not file or finish order.
+  ASSERT_EQ(2, cache.FinishJob(old, 10));
+  ASSERT_FALSE(cache.Get(a));
+  ASSERT_EQ(3000, cache.Get(b));
+  ASSERT_EQ(4000, cache.Get(c));
+  cache.OnFlushCompleted(20);
+  ASSERT_FALSE(cache.Get(b));
+  ASSERT_EQ(0, cache.FinishJob(active, 21));
+  ASSERT_EQ(4000, cache.Get(c));
+}
+
+TEST_F(RawSizeTest, GCCacheAndWALRecovery) {
   EnableReadLimiter();
-  Open();
-  Seed();
+  OpenAndSeed();
   GC();
   Flush();
-  ASSERT_EQ(0, reads_);  // GC supplied lengths; no reread at flush.
+  ASSERT_GT(Sizes().size(), 96);  // Flush kept the GC replacements' sizes.
+  ASSERT_EQ(0, reads_);
   ASSERT_EQ(0, BackfillReads());
   ASSERT_EQ(0, BackfillReadFailures());
-  Seed();  // Supply multiple eligible files for the next GC.
-  GC();
-  GetBlobStorage().lock()->raw_size_cache()->cache->SetCapacity(0);
-  const auto before = options_.rate_limiter->GetTotalBytesThrough(Env::IO_HIGH);
-  Flush();
-  ASSERT_GT(reads_, 0);
-  ASSERT_GE(options_.rate_limiter->GetTotalBytesThrough(Env::IO_HIGH) - before,
-            static_cast<int64_t>(reads_) * 1024);
-  ASSERT_EQ(reads_, BackfillReads());
-  ASSERT_EQ(0, BackfillReadFailures());
-  CompactAll();
-  CheckSingleOutput();
   Seed();
   GC();
-  reads_ = 0;
   Reopen();  // GC memtable is recovered from an unchanged legacy WAL.
+  const auto recovered = BackfillReads();
+  ASSERT_GT(recovered, 0);
+  ASSERT_EQ(0, BackfillReadFailures());
   VerifyLive();
-  Flush();
-  ASSERT_GT(reads_, 0);
+  ASSERT_OK(CompactFiles());
   CompactAll();
+  ASSERT_EQ(recovered, BackfillReads());
   CheckSingleOutput();
 }
 
-TEST_F(RawSizeTest, RecoveryFlushKeepsUnknownSizes) {
-  Open();
-  Seed();
+TEST_F(RawSizeTest, WALRecoverySkipsBackfillRate) {
+  options_.blob_raw_size_backfill_mode = BlobRawSizeBackfillMode::kManual;
+  options_.blob_raw_size_backfill_rate = 100;
+  options_.avoid_flush_during_recovery = false;
+  OpenAndSeed();
   GC();
-  TablePropertiesCollection before, after;
+  // WAL replay must leave ordinary values inline, even above min_blob_size.
+  ASSERT_OK(db_->Put(WriteOptions(), "inline", Value(0)));
+  TablePropertiesCollection before;
   ASSERT_OK(db_->GetPropertiesOfAllTables(&before));
+  // No RocksDB limiter is configured, so any request would be from backfill.
+  std::atomic<unsigned> requests{0};
+  const char* point = "GenericRateLimiter::Request";
+  sync_->SetCallBack(point, [&](void*) { ++requests; });
+  Reopen();  // WAL replay flushes before the Titan manifest opens.
+  sync_->ClearCallBack(point);
+  ASSERT_EQ(96, BackfillReads());
+  ASSERT_EQ(0, requests);
+  // Only the recovered addresses are live after GC.
+  ASSERT_EQ(96, Sizes(/*verify_addresses=*/true, before).size());
+  VerifyValue("inline", Value(0));
+  ASSERT_OK(db_->Delete(WriteOptions(), "inline"));
+  VerifyLive();
+  CompactAll();
+  ASSERT_EQ(96, BackfillReads());
+  CheckSingleOutput();
+}
+
+TEST_F(RawSizeTest, RecoveryWithBackfillOff) {
+  options_.blob_raw_size_backfill_mode = BlobRawSizeBackfillMode::kOff;
+  OpenAndSeed();
+  GC();
   const auto known = Sizes();
   options_.avoid_flush_during_recovery = false;
-  Reopen();  // Recovery flushes GC's BlobIndexes before Titan opens.
-  ASSERT_OK(db_->GetPropertiesOfAllTables(&after));
-  ASSERT_GT(after.size(), before.size());
+  Reopen();
   ASSERT_EQ(known, Sizes());
   ASSERT_EQ(0, BackfillReads());
   VerifyLive();
-
-  Reopen();  // The next rewrite should fill the missing lengths.
+  ASSERT_OK(db_->SetOptions({{"blob_raw_size_backfill_mode", "auto"}}));
   CompactAll();
   CheckSingleOutput();
   ASSERT_GT(BackfillReads(), 0);
-  ASSERT_EQ(0, BackfillReadFailures());
 }
 
 TEST_F(RawSizeTest, DropBeforeBuilder) { CheckStorageLifetime(true); }
@@ -2686,11 +2784,10 @@ TEST_F(RawSizeTest, InternalVersionsAndMixedEntries) {
   ASSERT_OK(db_->Put(WriteOptions(), "b", "inline"));
   ASSERT_OK(db_->Put(WriteOptions(), "c", std::string(307, 'z')));
   Flush();
-  ASSERT_EQ((std::vector<uint64_t>{101, 203, 307}),
-            Sizes(/*verify_addresses=*/true));
+  const std::vector<uint64_t> both_versions{101, 203, 307};
+  ASSERT_EQ(both_versions, Sizes(/*verify_addresses=*/true));
   CompactAll();
-  ASSERT_EQ((std::vector<uint64_t>{101, 203, 307}),
-            Sizes(/*verify_addresses=*/true));
+  ASSERT_EQ(both_versions, Sizes(/*verify_addresses=*/true));
   db_->ReleaseSnapshot(snapshot);
   CompactAll();
   ASSERT_EQ((std::vector<uint64_t>{203, 307}),
@@ -2699,7 +2796,7 @@ TEST_F(RawSizeTest, InternalVersionsAndMixedEntries) {
 }
 
 TEST_F(RawSizeTest, ReclaimedLegacyBlobStaysUnknown) {
-  OpenLegacySSTs();
+  OpenLegacySSTs(/*bottommost=*/true);
   GC();  // Legacy SSTs still refer to A; new indices are in the memtable.
   ASSERT_OK(db_->Put(WriteOptions(), "advance-sequence", "inline"));
   ASSERT_OK(db_impl_->TEST_PurgeObsoleteFiles());
@@ -2715,47 +2812,33 @@ TEST_F(RawSizeTest, ReclaimedLegacyBlobStaysUnknown) {
 TEST_F(RawSizeTest, CorruptLegacyBlobKeepsIndex) {
   options_.enable_blob_raw_size = false;
   options_.min_blob_size = 65536;
-  Open();
-  Seed();  // Inline inputs create output blobs before the failed size read.
-  ASSERT_OK(db_->Put(WriteOptions(), "zz", std::string(70000, 'z')));
-  Flush();
+  // Inline inputs create output blobs before the failed size read.
+  OpenAndSeed();
+  AddLargeBlobAndCompact();
   options_.enable_blob_raw_size = true;
   options_.min_blob_size = 32;
   options_.blob_file_target_size = 1024;
   Reopen();
-  SyncPoint::GetInstance()->SetCallBack(
-      "BlobDecoder::DecodeRecord",
-      [](void* arg) { ++*static_cast<uint32_t*>(arg); });
-  ASSERT_OK(CompactFiles());
+  ASSERT_OK(CompactWithCorruptBlobReads());
   ASSERT_GT(reads_, 0);
   ASSERT_EQ(96, Sizes().size());  // The unreadable zz blob has no size entry.
-  SyncPoint::GetInstance()->ClearCallBack("BlobDecoder::DecodeRecord");
   VerifyLive();
-  std::string value;
-  ASSERT_OK(db_->Get(ReadOptions(), "zz", &value));
-  ASSERT_EQ(std::string(70000, 'z'), value);
+  VerifyValue("zz", LargeValue());
   CompactAll();
   ASSERT_EQ(97, Sizes().size());  // A later rewrite fills the missing size.
 }
 
 TEST_F(RawSizeTest, FallbackReadErrorsKeepSizeHints) {
   OpenLegacySSTs();
-  ASSERT_OK(db_->Put(WriteOptions(), "zz", std::string(70000, 'z')));
-  Flush();
+  AddLargeBlobAndCompact();  // Test fallback where backfill is eligible.
   options_.blob_run_mode = TitanBlobRunMode::kFallback;
   Reopen();
   reads_ = 0;
-  SyncPoint::GetInstance()->SetCallBack(
-      "BlobDecoder::DecodeRecord",
-      [](void* arg) { ++*static_cast<uint32_t*>(arg); });
-  ASSERT_OK(CompactFiles());
+  ASSERT_OK(CompactWithCorruptBlobReads());
   ASSERT_EQ(0, reads_);  // No auxiliary retry of the failed fallback reads.
   ASSERT_EQ(std::vector<uint64_t>({70000}), Sizes());
-  SyncPoint::GetInstance()->ClearCallBack("BlobDecoder::DecodeRecord");
   VerifyLive();
-  std::string value;
-  ASSERT_OK(db_->Get(ReadOptions(), "zz", &value));
-  ASSERT_EQ(std::string(70000, 'z'), value);
+  VerifyValue("zz", LargeValue());
   CompactAll();
   ASSERT_TRUE(Sizes().empty());  // Successful fallback writes inline values.
   VerifyLive();
@@ -2763,8 +2846,8 @@ TEST_F(RawSizeTest, FallbackReadErrorsKeepSizeHints) {
 
 TEST_F(RawSizeTest, FailedBackfillKeepsSSTWriteError) {
   options_.enable_blob_raw_size = false;
-  Open();
-  Seed();
+  OpenAndSeed();
+  ASSERT_OK(CompactFiles());
   Close();
 
   auto fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
@@ -2773,18 +2856,16 @@ TEST_F(RawSizeTest, FailedBackfillKeepsSSTWriteError) {
   options_.enable_blob_raw_size = true;
   Open();
   WaitGCInitialization();
-  auto* sync = SyncPoint::GetInstance();
-  const char* read = "TitanTableBuilder::ResolveRawSize:Result";
   const char* write = "BlockBasedTableBuilder::WritePropertiesBlock:BlockData";
-  sync->SetCallBack(read, [](void* s) {
+  sync_->SetCallBack(kBackfillResult, [](void* s) {
     *static_cast<Status*>(s) = Status::IOError("backfill read");
   });
-  sync->SetCallBack(write, [&](void*) {
+  sync_->SetCallBack(write, [&](void*) {
     fs->SetFilesystemActive(false, IOStatus::IOError("output SST write"));
   });
   auto s = CompactFiles();
-  sync->ClearCallBack(read);
-  sync->ClearCallBack(write);
+  sync_->ClearCallBack(kBackfillResult);
+  sync_->ClearCallBack(write);
   fs->SetFilesystemActive(true);
   Close();
   options_.env = env_;
@@ -2803,21 +2884,25 @@ TEST_F(RawSizeTest, UnknownLiveEntryIsRetried) {
     SCOPED_TRACE(error.ToString());
     Seed();
     GC();
-    GetBlobStorage().lock()->raw_size_cache()->cache->SetCapacity(0);
-    const auto known_sizes = Sizes().size();
+    // Exercise failures both during WAL replay and in the startup flush.
+    options_.avoid_flush_during_recovery = error.IsIOError();
     const auto reads_before = BackfillReads();
     const auto failures_before = BackfillReadFailures();
     reads_ = 0;
-    SyncPoint::GetInstance()->SetCallBack(
-        "TitanTableBuilder::ResolveRawSize:Result",
-        [&](void* arg) { *static_cast<Status*>(arg) = error; });
-    Flush();
+    sync_->SetCallBack(kBackfillResult,
+                       [&](void* arg) { *static_cast<Status*>(arg) = error; });
+    Reopen();  // A failed recovery read must leave the index intact.
     ASSERT_GT(reads_, 0);
+    const auto recovery_reads = reads_.load();
+    ASSERT_OK(CompactFiles());  // L0 still defers missing sizes.
+    ASSERT_EQ(recovery_reads, reads_);
+    const auto known_sizes = Sizes().size();
+    ASSERT_OK(CompactFiles());  // Retry while the error persists.
+    ASSERT_GT(reads_, recovery_reads);
     ASSERT_EQ(known_sizes, Sizes().size());
     ASSERT_EQ(reads_, BackfillReads() - reads_before);
     ASSERT_EQ(reads_, BackfillReadFailures() - failures_before);
-    SyncPoint::GetInstance()->ClearCallBack(
-        "TitanTableBuilder::ResolveRawSize:Result");
+    sync_->ClearCallBack(kBackfillResult);
     VerifyLive();
     reads_ = 0;
     CompactAll();
@@ -2828,11 +2913,9 @@ TEST_F(RawSizeTest, UnknownLiveEntryIsRetried) {
 
 TEST_F(RawSizeTest, PlainSSTHasNoRawSizeWork) {
   std::atomic<unsigned> adapters{0};
-  SyncPoint::GetInstance()->SetCallBack("RawSizeIterator::Created",
-                                        [&](void*) { ++adapters; });
+  sync_->SetCallBack("RawSizeIterator::Created", [&](void*) { ++adapters; });
   options_.min_blob_size = 65536;
-  Open();
-  Seed();
+  OpenAndSeed();
   CompactAll();
   ASSERT_TRUE(Sizes().empty());
   ASSERT_EQ(0, adapters);
@@ -2845,17 +2928,12 @@ TEST_F(RawSizeTest, RangeDeletionAndSubcompaction) {
   options_.target_file_size_base = 4096;
   options_.compression = kNoCompression;
   Open();
-  for (int batch = 0; batch < 4; ++batch) {
-    for (int i = batch; i < 4096; i += 4) {
-      ASSERT_OK(db_->Put(WriteOptions(), GenKey(i), Value(i)));
-    }
-    Flush();
-  }
+  for (int batch = 0; batch < 4; ++batch) FlushValues(batch, 4096, 4);
   ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
                              GenKey(500), GenKey(3000)));
   Flush();
   uint64_t max_subcompactions = 0;
-  SyncPoint::GetInstance()->SetCallBack(
+  sync_->SetCallBack(
       "CompactionJob::GenSubcompactionBoundaries:1", [&](void* count) {
         max_subcompactions =
             std::max(max_subcompactions, *static_cast<uint64_t*>(count));
@@ -2896,10 +2974,7 @@ TEST_F(RawSizeTest, FilterSkipKeepsRawSizes) {
   options_.compaction_filter = &filter;
   options_.skip_value_in_compaction_filter = true;
   Open();
-  for (int i = 0; i < 1024; ++i) {
-    ASSERT_OK(db_->Put(WriteOptions(), GenKey(i), Value(i)));
-  }
-  Flush();
+  FlushValues(0, 1024);
   CompactAll();
   auto sizes = Sizes(/*verify_addresses=*/true);
   ASSERT_EQ(424, sizes.size());

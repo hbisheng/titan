@@ -32,9 +32,14 @@ TableBuilder *TitanTableFactory::NewTableBuilder(
     const TableBuilderOptions &options, WritableFileWriter *file) const {
   std::unique_ptr<TableBuilder> base_builder(
       base_factory_->NewTableBuilder(options, file));
-  // WAL recovery can flush before the Titan manifest is open. The plain
-  // builder preserves BlobIndexes and supplies no size hint to collectors.
-  if (!blob_file_set_->IsOpened()) return base_builder.release();
+  // Before the manifest opens, only wrap recovery flushes that need sizes.
+  const bool early = !blob_file_set_->IsOpened();
+  const bool recover_sizes =
+      recovering_.load() && cf_options_.enable_blob_raw_size &&
+      cf_options_.blob_raw_size_backfill_mode != BlobRawSizeBackfillMode::kOff;
+  if (early &&
+      (!recover_sizes || options.reason != TableFileCreationReason::kRecovery))
+    return base_builder.release();
   TitanCFOptions cf_options = cf_options_;
 
   std::shared_ptr<BlobStorage> blob_storage;
@@ -43,7 +48,7 @@ TableBuilder *TitanTableFactory::NewTableBuilder(
   // level of a cf is always cf_options.num_levels - 1.
   int num_levels = cf_options.num_levels;
 
-  {
+  if (!early) {
     MutexLock l(db_mutex_);
     cf_options.UpdateMutableOptions(mutable_cf_options_);
     blob_storage =
@@ -57,10 +62,9 @@ TableBuilder *TitanTableFactory::NewTableBuilder(
     backfill_priority = file->writable_file()->GetIOPriority();
   }
   return new TitanTableBuilder(
-      options.column_family_id, db_options_, cf_options,
-      std::move(base_builder), blob_manager_, blob_storage, stats_,
-      std::max(1, num_levels - 2) /* merge level */, options.level_at_creation,
-      backfill_priority, options.titan_manual_backfill);
+      options, db_options_, cf_options, std::move(base_builder), blob_manager_,
+      blob_storage, stats_, std::max(1, num_levels - 2) /* merge level */,
+      backfill_priority, recover_sizes);
 }
 
 }  // namespace titandb

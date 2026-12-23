@@ -14,14 +14,15 @@ namespace titandb {
 
 class TitanTableBuilder : public TableBuilder {
  public:
-  TitanTableBuilder(uint32_t cf_id, const TitanDBOptions& db_options,
+  TitanTableBuilder(const TableBuilderOptions& options,
+                    const TitanDBOptions& db_options,
                     const TitanCFOptions& cf_options,
                     std::unique_ptr<TableBuilder> base_builder,
                     std::shared_ptr<BlobFileManager> blob_manager,
                     std::shared_ptr<BlobStorage> blob_storage,
-                    TitanStats* stats, int merge_level, int target_level,
-                    Env::IOPriority backfill_priority, bool manual_backfill)
-      : cf_id_(cf_id),
+                    TitanStats* stats, int merge_level,
+                    Env::IOPriority backfill_priority, bool recover_sizes)
+      : cf_id_(options.column_family_id),
         db_options_(db_options),
         cf_options_(cf_options),
         base_builder_(std::move(base_builder)),
@@ -29,9 +30,24 @@ class TitanTableBuilder : public TableBuilder {
         blob_storage_(std::move(blob_storage)),
         stats_(stats),
         backfill_priority_(backfill_priority),
-        manual_backfill_(manual_backfill),
-        target_level_(target_level),
-        merge_level_(merge_level) {}
+        manual_backfill_(options.titan_manual_backfill),
+        target_level_(options.level_at_creation),
+        merge_level_(merge_level) {
+    if (options.reason == TableFileCreationReason::kRecovery) {
+      // WAL replay precedes the Titan manifest. Keep only the current file
+      // pinned by its prefetcher; release the reader on each file switch.
+      recovery_cache_ = std::make_unique<BlobFileCache>(
+          db_options_, cf_options_, NewLRUCache(0, 0), stats_);
+    }
+    const bool flush = options.reason == TableFileCreationReason::kFlush;
+    if (recover_sizes && (recovery_cache_ || flush)) {
+      raw_size_source_ = RawSizeSource::kRecovery;
+    } else if (flush) {
+      raw_size_source_ = RawSizeSource::kGCCache;
+    } else if (options.compaction_input_level > 0) {
+      raw_size_source_ = RawSizeSource::kCompaction;
+    }
+  }
 
   void Add(const Slice& key, const Slice& value) override;
   void AddWithTitanBlobRawSize(const Slice& key, const Slice& value,
@@ -53,6 +69,19 @@ class TitanTableBuilder : public TableBuilder {
   uint64_t GetTailSize() const override {
     return cf_options_.enable_blob_raw_size ? base_builder_->GetTailSize()
                                             : TableBuilder::GetTailSize();
+  }
+
+  // During WAL replay preserve the plain SST builder's metadata and sizing.
+  bool IsEmpty() const override {
+    return recovery_cache_ ? base_builder_->IsEmpty() : TableBuilder::IsEmpty();
+  }
+  uint64_t EstimatedFileSize() const override {
+    return recovery_cache_ ? base_builder_->EstimatedFileSize() : FileSize();
+  }
+  void SetSeqnoTimeTableProperties(const std::string& mapping,
+                                   uint64_t oldest_ancestor_time) override {
+    if (recovery_cache_)
+      base_builder_->SetSeqnoTimeTableProperties(mapping, oldest_ancestor_time);
   }
 
   bool NeedCompact() const override;
@@ -116,11 +145,14 @@ class TitanTableBuilder : public TableBuilder {
       finished_blobs_;
   bool raw_size_read_error_logged_ = false;
   uint64_t backfill_file_number_ = 0;
+  std::unique_ptr<BlobFileCache> recovery_cache_;
   std::unique_ptr<BlobFilePrefetcher> backfill_prefetcher_;
   std::unordered_map<uint64_t, std::unique_ptr<BlobFilePrefetcher>>
       input_file_prefetchers_;
   TitanStats* stats_;
   const Env::IOPriority backfill_priority_;
+  enum class RawSizeSource { kNone, kGCCache, kRecovery, kCompaction };
+  RawSizeSource raw_size_source_ = RawSizeSource::kNone;
   const bool manual_backfill_;
 
   // target level in LSM-Tree for generated SSTs and blob files

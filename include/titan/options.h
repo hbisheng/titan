@@ -78,10 +78,12 @@ struct MutableTitanCFOptions;
 struct TitanCFOptions : public ColumnFamilyOptions {
   // Persist raw blob sizes in SSTs. Backfill may read existing blobs.
   bool enable_blob_raw_size = false;
-  // Controls only extra reads. Flush and compaction always keep known sizes.
+  // Both manual and auto recover sizes for GC writes replayed from the WAL.
+  // After open, only compactions starting at L1 or deeper may backfill.
   BlobRawSizeBackfillMode blob_raw_size_backfill_mode =
       BlobRawSizeBackfillMode::kOff;
-  // Logical blob reads per second across this CF's builders. Zero is unlimited.
+  // Logical blob reads per second across this CF's compactions. Zero is
+  // unlimited. Startup recovery skips this limit.
   uint32_t blob_raw_size_backfill_rate = 0;
 
   // The smallest value to store in blob files. Value smaller than

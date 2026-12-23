@@ -53,6 +53,8 @@ class TitanTableFactory : public TableFactory {
     mutable_cf_options_ = mutable_cf_options;
   }
 
+  void SetRecovering(bool recovering) { recovering_ = recovering; }
+
   bool IsDeleteRangeSupported() const override {
     return base_factory_->IsDeleteRangeSupported();
   }
@@ -67,6 +69,7 @@ class TitanTableFactory : public TableFactory {
   port::Mutex* db_mutex_;
   BlobFileSet* blob_file_set_;
   TitanStats* stats_;
+  std::atomic<bool> recovering_{false};
 };
 
 }  // namespace titandb
