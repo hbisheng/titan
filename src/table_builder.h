@@ -30,7 +30,7 @@ class TitanTableBuilder : public TableBuilder {
         blob_storage_(std::move(blob_storage)),
         stats_(stats),
         backfill_priority_(backfill_priority),
-        manual_backfill_(options.titan_manual_backfill),
+        backfill_range_(options.titan_backfill_range),
         target_level_(options.level_at_creation),
         merge_level_(merge_level) {
     if (options.reason == TableFileCreationReason::kRecovery) {
@@ -44,7 +44,7 @@ class TitanTableBuilder : public TableBuilder {
       raw_size_source_ = RawSizeSource::kRecovery;
     } else if (flush) {
       raw_size_source_ = RawSizeSource::kGCCache;
-    } else if (options.compaction_input_level > 0) {
+    } else if (backfill_range_) {
       raw_size_source_ = RawSizeSource::kCompaction;
     }
   }
@@ -125,7 +125,8 @@ class TitanTableBuilder : public TableBuilder {
   void AddBase(const Slice& key, const ParsedInternalKey& parsedKey,
                const Slice& value, std::optional<uint32_t> raw_size);
 
-  std::optional<uint32_t> ResolveRawSize(const Slice& value);
+  std::optional<uint32_t> ResolveRawSize(const Slice& user_key,
+                                         const Slice& value);
   void AddWithRawSize(const Slice& key, const Slice& value,
                       std::optional<uint32_t> raw_size);
 
@@ -153,7 +154,7 @@ class TitanTableBuilder : public TableBuilder {
   const Env::IOPriority backfill_priority_;
   enum class RawSizeSource { kNone, kGCCache, kRecovery, kCompaction };
   RawSizeSource raw_size_source_ = RawSizeSource::kNone;
-  const bool manual_backfill_;
+  const std::shared_ptr<const TitanBlobBackfillRange> backfill_range_;
 
   // target level in LSM-Tree for generated SSTs and blob files
   int target_level_;

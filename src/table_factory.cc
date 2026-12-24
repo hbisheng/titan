@@ -34,9 +34,9 @@ TableBuilder *TitanTableFactory::NewTableBuilder(
       base_factory_->NewTableBuilder(options, file));
   // Before the manifest opens, only wrap recovery flushes that need sizes.
   const bool early = !blob_file_set_->IsOpened();
-  const bool recover_sizes =
-      recovering_.load() && cf_options_.enable_blob_raw_size &&
-      cf_options_.blob_raw_size_backfill_mode != BlobRawSizeBackfillMode::kOff;
+  const bool recover_sizes = recovering_.load() &&
+                             cf_options_.enable_blob_raw_size &&
+                             cf_options_.enable_blob_raw_size_backfill;
   if (early &&
       (!recover_sizes || options.reason != TableFileCreationReason::kRecovery))
     return base_builder.release();

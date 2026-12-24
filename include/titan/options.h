@@ -59,8 +59,6 @@ enum class TitanBlobRunMode {
                   // and store the value in SST file.
 };
 
-enum class BlobRawSizeBackfillMode : uint8_t { kOff, kManual, kAuto };
-
 struct TitanOptionsHelper {
   static std::map<TitanBlobRunMode, std::string> blob_run_mode_to_string;
   static std::unordered_map<std::string, TitanBlobRunMode>
@@ -78,13 +76,9 @@ struct MutableTitanCFOptions;
 struct TitanCFOptions : public ColumnFamilyOptions {
   // Persist raw blob sizes in SSTs. Backfill may read existing blobs.
   bool enable_blob_raw_size = false;
-  // Both manual and auto recover sizes for GC writes replayed from the WAL.
-  // After open, only compactions starting at L1 or deeper may backfill.
-  BlobRawSizeBackfillMode blob_raw_size_backfill_mode =
-      BlobRawSizeBackfillMode::kOff;
-  // Logical blob reads per second across this CF's compactions. Zero is
-  // unlimited. Startup recovery skips this limit.
-  uint32_t blob_raw_size_backfill_rate = 0;
+  // Allow extra blob reads during bounded manual repair and startup recovery.
+  // Only effective when enable_blob_raw_size is true.
+  bool enable_blob_raw_size_backfill = true;
 
   // The smallest value to store in blob files. Value smaller than
   // this threshold will be inlined in base DB.
@@ -241,15 +235,13 @@ struct MutableTitanCFOptions {
   MutableTitanCFOptions() : MutableTitanCFOptions(TitanCFOptions()) {}
 
   explicit MutableTitanCFOptions(const TitanCFOptions& opts)
-      : blob_raw_size_backfill_mode(opts.blob_raw_size_backfill_mode),
-        blob_raw_size_backfill_rate(opts.blob_raw_size_backfill_rate),
+      : enable_blob_raw_size_backfill(opts.enable_blob_raw_size_backfill),
         blob_run_mode(opts.blob_run_mode),
         min_blob_size(opts.min_blob_size),
         blob_file_compression(opts.blob_file_compression),
         blob_file_discardable_ratio(opts.blob_file_discardable_ratio) {}
 
-  BlobRawSizeBackfillMode blob_raw_size_backfill_mode;
-  uint32_t blob_raw_size_backfill_rate;
+  bool enable_blob_raw_size_backfill;
   TitanBlobRunMode blob_run_mode;
   uint64_t min_blob_size;
   CompressionType blob_file_compression;

@@ -10,7 +10,7 @@ namespace titandb {
 TablePropertiesCollector*
 BlobFileSizeCollectorFactory::CreateTablePropertiesCollector(
     rocksdb::TablePropertiesCollectorFactory::Context /* context */) {
-  return new BlobFileSizeCollector(raw_sizes_);
+  return new BlobFileSizeCollector();
 }
 
 const std::string BlobFileSizeCollector::kPropertiesName =
@@ -54,7 +54,7 @@ Status BlobFileSizeCollector::AddEntry(const Slice& value, EntryType type,
   if (!s.ok()) return s;
   // Omit unknown lengths so a later rewrite can backfill them. These entries
   // still contribute to the GC file accounting below.
-  if (collect_raw_sizes_ && raw_size) {
+  if (raw_size) {
     raw_sizes_.emplace_back(index.file_number, index.blob_handle.offset,
                             *raw_size);
   }

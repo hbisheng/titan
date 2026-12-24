@@ -2,6 +2,7 @@
 #ifndef __STDC_FORMAT_MACROS
 #define __STDC_FORMAT_MACROS
 #endif
+#include <atomic>
 #include <cinttypes>
 
 #include "blob_file_cache.h"
@@ -9,7 +10,6 @@
 #include "blob_gc.h"
 #include "blob_raw_size.h"
 #include "rocksdb/options.h"
-#include "rocksdb/rate_limiter.h"
 #include "titan_stats.h"
 
 namespace rocksdb {
@@ -25,6 +25,7 @@ class BlobStorage {
               std::shared_ptr<BlobFileCache> _file_cache, TitanStats* stats,
               std::atomic<bool>* initialized)
       : db_options_(_db_options),
+        backfill_enabled_(_cf_options.enable_blob_raw_size_backfill),
         cf_options_(_cf_options),
         mutable_cf_options_(_cf_options),
         cf_id_(cf_id),
@@ -38,7 +39,6 @@ class BlobStorage {
         initialized_(initialized) {
     if (_cf_options.enable_blob_raw_size) {
       raw_size_cache_ = std::make_shared<BlobRawSizeCache>();
-      UpdateBackfill(mutable_cf_options_);
     }
   }
 
@@ -65,8 +65,10 @@ class BlobStorage {
     return raw_size_cache_;
   }
 
-  // All active builders consult the same policy, including after SetOptions.
-  bool AllowRawSizeBackfill(bool manual_backfill, bool* limited) const;
+  // Running repairs pick up online changes before the next missing size.
+  bool backfill_enabled() const {
+    return backfill_enabled_.load(std::memory_order_relaxed);
+  }
 
   Cache* blob_cache() { return blob_cache_.get(); }
 
@@ -177,13 +179,8 @@ class BlobStorage {
 
   void SetMutableCFOptions(const MutableTitanCFOptions& options) {
     MutexLock l(&mutex_);
-    if (raw_size_cache_ &&
-        (options.blob_raw_size_backfill_mode !=
-             mutable_cf_options_.blob_raw_size_backfill_mode ||
-         options.blob_raw_size_backfill_rate !=
-             mutable_cf_options_.blob_raw_size_backfill_rate)) {
-      UpdateBackfill(options);
-    }
+    backfill_enabled_.store(options.enable_blob_raw_size_backfill,
+                            std::memory_order_relaxed);
     mutable_cf_options_ = options;
   }
 
@@ -199,12 +196,7 @@ class BlobStorage {
   bool RemoveFile(uint64_t file_number);
 
   TitanDBOptions db_options_;
-  struct Backfill {
-    BlobRawSizeBackfillMode mode;
-    std::unique_ptr<RateLimiter> limiter;
-  };
-  void UpdateBackfill(const MutableTitanCFOptions& options);
-  std::shared_ptr<Backfill> backfill_;
+  std::atomic<bool> backfill_enabled_;
   std::shared_ptr<BlobRawSizeCache> raw_size_cache_;
   TitanCFOptions cf_options_;
   MutableTitanCFOptions mutable_cf_options_;

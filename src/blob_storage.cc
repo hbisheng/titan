@@ -6,42 +6,6 @@
 namespace rocksdb {
 namespace titandb {
 
-void BlobStorage::UpdateBackfill(const MutableTitanCFOptions& options) {
-  std::shared_ptr<Backfill> next;
-  if (options.blob_raw_size_backfill_mode != BlobRawSizeBackfillMode::kOff) {
-    next = std::make_shared<Backfill>();
-    next->mode = options.blob_raw_size_backfill_mode;
-    const int64_t rate = options.blob_raw_size_backfill_rate;
-    if (rate) {
-      // One token per record. Pick an integral burst near 100 ms, including
-      // rates below ten reads/s where the default refill would grant zero.
-      const int64_t burst = (rate + 9) / 10;
-      const int64_t period_us = (burst * 1000000 + rate - 1) / rate;
-      next->limiter.reset(NewGenericRateLimiter(rate, period_us, 10,
-                                                RateLimiter::Mode::kReadsOnly));
-    }
-  }
-  auto old = std::atomic_exchange(&backfill_, next);
-  // Release old waiters on the next refill. They recheck the new policy.
-  if (old && old->limiter) old->limiter->SetBytesPerSecond(1000000000);
-}
-
-bool BlobStorage::AllowRawSizeBackfill(bool manual_backfill,
-                                       bool* limited) const {
-  for (;;) {
-    auto policy = std::atomic_load(&backfill_);
-    if (!policy ||
-        (policy->mode == BlobRawSizeBackfillMode::kManual && !manual_backfill))
-      return false;
-    *limited = policy->limiter != nullptr;
-    if (!*limited) return true;
-    // Never hold the DB or storage mutex while waiting.
-    policy->limiter->Request(1, Env::IO_LOW, nullptr,
-                             RateLimiter::OpType::kRead);
-    if (policy == std::atomic_load(&backfill_)) return true;
-  }
-}
-
 std::string BlobStorage::EncodeBlobCache(const BlobIndex& index) {
   std::string cache_key(cache_prefix_);
   PutVarint64(&cache_key, index.file_number);

@@ -35,7 +35,7 @@ class BlobFileSizeCollectorTest : public testing::Test {
         file_name_(tmpdir_ + "/TEST") {
     db_options_.dirname = tmpdir_;
     auto blob_file_size_collector_factory =
-        std::make_shared<BlobFileSizeCollectorFactory>(true);
+        std::make_shared<BlobFileSizeCollectorFactory>();
     collectors_.emplace_back(new UserKeyTablePropertiesCollectorFactory(
         blob_file_size_collector_factory));
     // Refresh options.
@@ -153,7 +153,7 @@ TEST_F(BlobFileSizeCollectorTest, Basic) {
 
 TEST_F(BlobFileSizeCollectorTest, UnknownSizesDoNotAffectFileAccounting) {
   for (bool all_unknown : {false, true}) {
-    BlobFileSizeCollector collector(true);
+    BlobFileSizeCollector collector;
     const std::optional<uint64_t> lengths[] = {0, std::nullopt, UINT32_MAX,
                                                uint64_t{UINT32_MAX} + 1};
     for (uint64_t i = 0; i < 4; ++i) {

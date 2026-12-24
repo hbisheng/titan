@@ -27,8 +27,9 @@ void TitanTableBuilder::Add(const Slice& key, const Slice& value) {
   if (!recovery_cache_) return AddImpl(key, value, std::nullopt);
 
   // WAL replay must not create or relocate blobs before the manifest opens.
-  if (ExtractValueType(key) == kTypeTitanBlobIndex && ok()) {
-    AddWithRawSize(key, value, ResolveRawSize(value));
+  if (raw_size_source_ == RawSizeSource::kRecovery &&
+      ExtractValueType(key) == kTypeTitanBlobIndex && ok()) {
+    AddWithRawSize(key, value, ResolveRawSize(ExtractUserKey(key), value));
   } else {
     base_builder_->Add(key, value);
   }
@@ -130,9 +131,10 @@ void TitanTableBuilder::AddBase(const Slice& key,
                                 const ParsedInternalKey& parsedKey,
                                 const Slice& value,
                                 std::optional<uint32_t> raw_size) {
-  if (cf_options_.enable_blob_raw_size &&
+  if (raw_size_source_ != RawSizeSource::kNone &&
+      cf_options_.enable_blob_raw_size &&
       parsedKey.type == kTypeTitanBlobIndex && !raw_size && ok()) {
-    raw_size = ResolveRawSize(value);
+    raw_size = ResolveRawSize(parsedKey.user_key, value);
   }
   // "parsedKey" was parsed from "key" (i.e., an internal key).
   if (builder_unbuffered()) {
@@ -149,19 +151,22 @@ void TitanTableBuilder::AddBase(const Slice& key,
   }
 }
 
-std::optional<uint32_t> TitanTableBuilder::ResolveRawSize(const Slice& value) {
+std::optional<uint32_t> TitanTableBuilder::ResolveRawSize(const Slice& user_key,
+                                                          const Slice& value) {
   if (!blob_storage_ && !recovery_cache_) return std::nullopt;
-  if (raw_size_source_ == RawSizeSource::kNone) return std::nullopt;
   if (raw_size_source_ == RawSizeSource::kGCCache) {
     const auto& cache = blob_storage_->raw_size_cache();
     return cache ? cache->Get(value) : std::nullopt;
   }
 
-  // Recovery skips the compaction budget but still honors RocksDB's read limit.
-  bool limited = false;
-  if (raw_size_source_ == RawSizeSource::kCompaction &&
-      !blob_storage_->AllowRawSizeBackfill(manual_backfill_, &limited))
-    return std::nullopt;
+  if (raw_size_source_ == RawSizeSource::kCompaction) {
+    // A bottommost rewrite may include keys outside the requested Region.
+    const auto* cmp = cf_options_.comparator;
+    if (!blob_storage_->backfill_enabled() ||
+        cmp->CompareWithoutTimestamp(user_key, backfill_range_->begin) < 0 ||
+        cmp->CompareWithoutTimestamp(user_key, backfill_range_->end) >= 0)
+      return std::nullopt;
+  }
 
   BlobIndex index;
   Slice copy = value;
@@ -183,12 +188,8 @@ std::optional<uint32_t> TitanTableBuilder::ResolveRawSize(const Slice& value) {
                                                        &backfill_prefetcher_);
   }
   if (s.ok()) {
-    // A real priority also disables speculative prefetch under a read budget.
-    const auto priority = limited && backfill_priority_ == Env::IO_TOTAL
-                              ? Env::IO_LOW
-                              : backfill_priority_;
     s = backfill_prefetcher_->Get(ReadOptions(), index.blob_handle, &record,
-                                  &buffer, priority);
+                                  &buffer, backfill_priority_);
   }
   UpdateIOBytes(prev_read, prev_written, &io_bytes_read_, &io_bytes_written_);
   TEST_SYNC_POINT_CALLBACK("TitanTableBuilder::ResolveRawSize:Result", &s);

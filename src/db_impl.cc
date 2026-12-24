@@ -4,7 +4,6 @@
 #define __STDC_FORMAT_MACROS
 #endif
 
-#include <charconv>
 #include <cinttypes>
 
 #include "db/arena_wrapped_db_iter.h"
@@ -284,8 +283,7 @@ Status TitanDBImpl::OpenImpl(const std::vector<TitanCFDescriptor>& descs,
     // Disable compactions before blob file set is initialized.
     cf_opts.disable_auto_compactions = true;
     cf_opts.table_properties_collector_factories.emplace_back(
-        std::make_shared<BlobFileSizeCollectorFactory>(
-            desc.options.enable_blob_raw_size));
+        std::make_shared<BlobFileSizeCollectorFactory>());
     titan_table_factories.push_back(std::make_shared<TitanTableFactory>(
         db_options_, desc.options, blob_manager_, &mutex_, blob_file_set_.get(),
         stats_.get()));
@@ -464,8 +462,7 @@ Status TitanDBImpl::CreateColumnFamilies(
         stats_.get()));
     options.table_factory = titan_table_factory.back();
     options.table_properties_collector_factories.emplace_back(
-        std::make_shared<BlobFileSizeCollectorFactory>(
-            desc.options.enable_blob_raw_size));
+        std::make_shared<BlobFileSizeCollectorFactory>());
     if (options.compaction_filter != nullptr ||
         options.compaction_filter_factory != nullptr) {
       std::shared_ptr<TitanCompactionFilterFactory> titan_cf_factory =
@@ -1109,27 +1106,10 @@ Status TitanDBImpl::ExtractTitanCfOptions(
   for (auto it = new_options.begin(); it != new_options.end();) {
     const std::string& name = it->first;
     const std::string& value = it->second;
-    if (name == "blob_raw_size_backfill_mode") {
-      if (value == "off") {
-        mutable_cf_options.blob_raw_size_backfill_mode =
-            BlobRawSizeBackfillMode::kOff;
-      } else if (value == "manual") {
-        mutable_cf_options.blob_raw_size_backfill_mode =
-            BlobRawSizeBackfillMode::kManual;
-      } else if (value == "auto") {
-        mutable_cf_options.blob_raw_size_backfill_mode =
-            BlobRawSizeBackfillMode::kAuto;
-      } else {
+    if (name == "enable_blob_raw_size_backfill") {
+      if (value != "true" && value != "false")
         return Status::InvalidArgument(name, value);
-      }
-      it = new_options.erase(it);
-      changed = true;
-    } else if (name == "blob_raw_size_backfill_rate") {
-      const auto* end = value.data() + value.size();
-      auto result = std::from_chars(
-          value.data(), end, mutable_cf_options.blob_raw_size_backfill_rate);
-      if (result.ec != std::errc() || result.ptr != end)
-        return Status::InvalidArgument(name, value);
+      mutable_cf_options.enable_blob_raw_size_backfill = value == "true";
       it = new_options.erase(it);
       changed = true;
     } else if (name == "blob_run_mode") {
