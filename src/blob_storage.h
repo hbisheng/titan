@@ -8,7 +8,6 @@
 #include "blob_file_cache.h"
 #include "blob_format.h"
 #include "blob_gc.h"
-#include "blob_raw_size.h"
 #include "rocksdb/options.h"
 #include "titan_stats.h"
 
@@ -36,11 +35,7 @@ class BlobStorage {
         file_cache_(_file_cache),
         destroyed_(false),
         stats_(stats),
-        initialized_(initialized) {
-    if (_cf_options.enable_blob_raw_size) {
-      raw_size_cache_ = std::make_shared<BlobRawSizeCache>();
-    }
-  }
+        initialized_(initialized) {}
 
   ~BlobStorage() {
     for (auto& file : files_) {
@@ -59,10 +54,6 @@ class BlobStorage {
   const std::vector<GCScore> gc_score() {
     MutexLock l(&mutex_);
     return gc_score_;
-  }
-
-  const std::shared_ptr<BlobRawSizeCache>& raw_size_cache() const {
-    return raw_size_cache_;
   }
 
   // Running repairs pick up online changes before the next missing size.
@@ -197,7 +188,6 @@ class BlobStorage {
 
   TitanDBOptions db_options_;
   std::atomic<bool> backfill_enabled_;
-  std::shared_ptr<BlobRawSizeCache> raw_size_cache_;
   TitanCFOptions cf_options_;
   MutableTitanCFOptions mutable_cf_options_;
   const uint32_t cf_id_;

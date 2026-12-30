@@ -2,7 +2,6 @@
 
 #include "db_impl.h"
 #include "file/writable_file_writer.h"
-#include "raw_size_iterator.h"
 #include "rocksdb/rate_limiter.h"
 #include "table_builder.h"
 
@@ -19,15 +18,6 @@ Status TitanTableFactory::NewTableReader(
                                        prefetch_index_and_filter_in_cache);
 }
 
-InternalIterator *TitanTableFactory::WrapCompactionIterator(
-    InternalIterator *input, const TableReader &reader,
-    const ReadOptions &options, Arena *arena) const {
-  // Current compaction inputs are heap allocated. Keep other allocation
-  // modes unwrapped; the builder can still backfill missing sizes.
-  if (!cf_options_.enable_blob_raw_size || arena) return input;
-  return NewRawSizeIterator(input, reader, options.rate_limiter_priority);
-}
-
 TableBuilder *TitanTableFactory::NewTableBuilder(
     const TableBuilderOptions &options, WritableFileWriter *file) const {
   std::unique_ptr<TableBuilder> base_builder(
@@ -37,8 +27,8 @@ TableBuilder *TitanTableFactory::NewTableBuilder(
   const bool recover_sizes = recovering_.load() &&
                              cf_options_.enable_blob_raw_size &&
                              cf_options_.enable_blob_raw_size_backfill;
-  if (early &&
-      (!recover_sizes || options.reason != TableFileCreationReason::kRecovery))
+  if (early && (!cf_options_.enable_blob_raw_size ||
+                options.reason != TableFileCreationReason::kRecovery))
     return base_builder.release();
   TitanCFOptions cf_options = cf_options_;
 
@@ -64,7 +54,9 @@ TableBuilder *TitanTableFactory::NewTableBuilder(
   return new TitanTableBuilder(
       options, db_options_, cf_options, std::move(base_builder), blob_manager_,
       blob_storage, stats_, std::max(1, num_levels - 2) /* merge level */,
-      backfill_priority, recover_sizes);
+      backfill_priority, recover_sizes,
+      cf_options.enable_blob_raw_size ? blob_file_set_->RawSizeCache()
+                                      : nullptr);
 }
 
 }  // namespace titandb

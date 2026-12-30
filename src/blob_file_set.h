@@ -1,22 +1,21 @@
 #pragma once
 
-#include <cstdint>
-
 #include <atomic>
+#include <cstdint>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
+#include "blob_file_cache.h"
+#include "blob_storage.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
 #include "port/port.h"
 #include "rocksdb/options.h"
 #include "rocksdb/status.h"
-#include "util/mutexlock.h"
-
-#include "blob_file_cache.h"
-#include "blob_storage.h"
 #include "titan/options.h"
 #include "titan_stats.h"
+#include "util/mutexlock.h"
 #include "version_edit.h"
 
 namespace rocksdb {
@@ -96,6 +95,12 @@ class BlobFileSet {
     return obsolete_columns_.count(cf_id) > 0;
   }
 
+  std::shared_ptr<Cache> RawSizeCache() {
+    std::call_once(raw_size_once_,
+                   [&] { raw_size_cache_ = NewLRUCache(256ULL << 20, 3); });
+    return raw_size_cache_;
+  }
+
   bool IsOpened() { return opened_.load(std::memory_order_acquire); }
 
  private:
@@ -117,6 +122,8 @@ class BlobFileSet {
   std::shared_ptr<Cache> file_cache_;
 
   TitanStats* stats_;
+  std::once_flag raw_size_once_;
+  std::shared_ptr<Cache> raw_size_cache_;
   port::Mutex* mutex_;
 
   // Indicate whether the gc initialization is finished.

@@ -24,19 +24,6 @@ TitanTableBuilder::NewCachedRecordContext(const ParsedInternalKey& ikey,
 }
 
 void TitanTableBuilder::Add(const Slice& key, const Slice& value) {
-  if (!recovery_cache_) return AddImpl(key, value, std::nullopt);
-
-  // WAL replay must not create or relocate blobs before the manifest opens.
-  if (raw_size_source_ == RawSizeSource::kRecovery &&
-      ExtractValueType(key) == kTypeTitanBlobIndex && ok()) {
-    AddWithRawSize(key, value, ResolveRawSize(ExtractUserKey(key), value));
-  } else {
-    base_builder_->Add(key, value);
-  }
-}
-
-void TitanTableBuilder::AddImpl(const Slice& key, const Slice& value,
-                                std::optional<uint32_t> raw_size) {
   if (!ok()) return;
 
   ParsedInternalKey ikey;
@@ -45,6 +32,8 @@ void TitanTableBuilder::AddImpl(const Slice& key, const Slice& value,
     return;
   }
 
+  // Before the manifest opens WAL replay can only write an SST.
+  if (recovery_cache_) return AddBase(key, ikey, value);
   uint64_t prev_bytes_read = 0;
   uint64_t prev_bytes_written = 0;
   SavePrevIOBytes(&prev_bytes_read, &prev_bytes_written);
@@ -78,13 +67,16 @@ void TitanTableBuilder::AddImpl(const Slice& key, const Slice& value,
       // TODO: return error if it is indeed an error.
       assert(blob_builder_ == nullptr);
       // Retain the index and its size hint without repeating the failed read.
-      AddWithRawSize(key, value, raw_size);
+      AddWithRawSize(key, value,
+                     cf_options_.enable_blob_raw_size
+                         ? sizes_.Get(db_options_, index, backfill_priority_)
+                         : std::nullopt);
     }
   } else if (ikey.type == kTypeValue &&
              cf_options_.blob_run_mode == TitanBlobRunMode::kNormal) {
     bool is_small_kv = value.size() < cf_options_.min_blob_size;
     if (is_small_kv) {
-      AddBase(key, ikey, copy, raw_size);
+      AddBase(key, ikey, copy);
     } else {
       // We write to blob file and insert index
       AddBlob(ikey, copy);
@@ -110,7 +102,7 @@ void TitanTableBuilder::AddImpl(const Slice& key, const Slice& value,
         gc_num_keys_relocated_++;
         gc_bytes_relocated_ += record.value.size();
         AddBlob(ikey, record.value);
-        if (ok()) return;
+        return;
       } else {
         ++error_read_cnt_;
         TITAN_LOG_DEBUG(db_options_.info_log,
@@ -118,23 +110,36 @@ void TitanTableBuilder::AddImpl(const Slice& key, const Slice& value,
                         index.file_number, get_status.ToString().c_str());
       }
     }
-    Slice another_copy = value;
-    AddBase(key, ikey, another_copy, raw_size);
+    AddBase(key, ikey, value);
   } else {
     // Mainly processing kTypeMerge and kTypeTitanBlobIndex in both flushing and
     // compaction.
-    AddBase(key, ikey, copy, raw_size);
+    AddBase(key, ikey, copy);
   }
 }
 
 void TitanTableBuilder::AddBase(const Slice& key,
                                 const ParsedInternalKey& parsedKey,
-                                const Slice& value,
-                                std::optional<uint32_t> raw_size) {
-  if (raw_size_source_ != RawSizeSource::kNone &&
-      cf_options_.enable_blob_raw_size &&
-      parsedKey.type == kTypeTitanBlobIndex && !raw_size && ok()) {
-    raw_size = ResolveRawSize(parsedKey.user_key, value);
+                                const Slice& value) {
+  std::optional<uint32_t> raw_size;
+  if (cf_options_.enable_blob_raw_size &&
+      parsedKey.type == kTypeTitanBlobIndex) {
+    BlobIndex index;
+    Slice copy = value;
+    if (index.DecodeFrom(&copy).ok()) {
+      raw_size = sizes_.Get(db_options_, index, backfill_priority_);
+      if (!raw_size && raw_size_source_ != RawSizeSource::kNone) {
+        BlobRecord record;
+        OwnedSlice buffer;
+        raw_size = ResolveRawSize(parsedKey.user_key, index, &record, &buffer);
+        // A legacy blob file is immutable. Persist a successful manual repair
+        // by relocating this record only. Never relocate during WAL replay.
+        if (raw_size && raw_size_source_ == RawSizeSource::kCompaction &&
+            relocate_repair_) {
+          return AddBlob(parsedKey, record.value);
+        }
+      }
+    }
   }
   // "parsedKey" was parsed from "key" (i.e., an internal key).
   if (builder_unbuffered()) {
@@ -151,14 +156,10 @@ void TitanTableBuilder::AddBase(const Slice& key,
   }
 }
 
-std::optional<uint32_t> TitanTableBuilder::ResolveRawSize(const Slice& user_key,
-                                                          const Slice& value) {
+std::optional<uint32_t> TitanTableBuilder::ResolveRawSize(
+    const Slice& user_key, const BlobIndex& index, BlobRecord* record,
+    OwnedSlice* buffer) {
   if (!blob_storage_ && !recovery_cache_) return std::nullopt;
-  if (raw_size_source_ == RawSizeSource::kGCCache) {
-    const auto& cache = blob_storage_->raw_size_cache();
-    return cache ? cache->Get(value) : std::nullopt;
-  }
-
   if (raw_size_source_ == RawSizeSource::kCompaction) {
     // A bottommost rewrite may include keys outside the requested Region.
     const auto* cmp = cf_options_.comparator;
@@ -168,11 +169,6 @@ std::optional<uint32_t> TitanTableBuilder::ResolveRawSize(const Slice& user_key,
       return std::nullopt;
   }
 
-  BlobIndex index;
-  Slice copy = value;
-  if (!index.DecodeFrom(&copy).ok()) return std::nullopt;
-  BlobRecord record;
-  OwnedSlice buffer;
   TEST_SYNC_POINT("TitanTableBuilder::ResolveRawSize:ReadBlob");
   uint64_t prev_read = 0, prev_written = 0;
   SavePrevIOBytes(&prev_read, &prev_written);
@@ -188,14 +184,16 @@ std::optional<uint32_t> TitanTableBuilder::ResolveRawSize(const Slice& user_key,
                                                        &backfill_prefetcher_);
   }
   if (s.ok()) {
-    s = backfill_prefetcher_->Get(ReadOptions(), index.blob_handle, &record,
-                                  &buffer, backfill_priority_);
+    s = backfill_prefetcher_->Get(ReadOptions(), index.blob_handle, record,
+                                  buffer, backfill_priority_);
+    if (s.ok() && record->key != user_key)
+      s = Status::Corruption("blob key mismatch");
   }
   UpdateIOBytes(prev_read, prev_written, &io_bytes_read_, &io_bytes_written_);
   TEST_SYNC_POINT_CALLBACK("TitanTableBuilder::ResolveRawSize:Result", &s);
   if (s.ok()) {
-    bytes_read_ += record.size();
-    return ToBlobRawSize(record.value.size());
+    bytes_read_ += record->size();
+    return ToBlobRawSize(record->value.size());
   }
   RecordTick(statistics(stats_), TITAN_BLOB_RAW_SIZE_BACKFILL_READ_FAILURES);
   // Size reads are auxiliary: preserve the index so statistics collection
@@ -267,8 +265,10 @@ void TitanTableBuilder::AddBlob(const ParsedInternalKey& ikey,
   UpdateIOBytes(prev_bytes_read, prev_bytes_written, &io_bytes_read_,
                 &io_bytes_written_);
 
-  if (blob_handle_->GetFile()->GetFileSize() >=
-      cf_options_.blob_file_target_size) {
+  if (!ok()) return;
+  if (blob_builder_->RawSizeIndexFull() ||
+      blob_handle_->GetFile()->GetFileSize() >=
+          cf_options_.blob_file_target_size) {
     // if blob file hit the size limit, we have to finish it
     // in this case, when calling `BlobFileBuilder::Finish`, builder will be in
     // unbuffered state, so it will not trigger another `AddBlobResultsToBase`
@@ -276,7 +276,7 @@ void TitanTableBuilder::AddBlob(const ParsedInternalKey& ikey,
     FinishBlobFile();
   }
 
-  AddBlobResultsToBase(contexts);
+  if (ok()) AddBlobResultsToBase(contexts);
 }
 
 void TitanTableBuilder::AddBlobResultsToBase(
@@ -319,7 +319,7 @@ void TitanTableBuilder::FinishBlobFile() {
     s = blob_builder_->Finish(&contexts);
     UpdateIOBytes(prev_bytes_read, prev_bytes_written, &io_bytes_read_,
                   &io_bytes_written_);
-    AddBlobResultsToBase(contexts);
+    if (s.ok()) AddBlobResultsToBase(contexts);
 
     if (s.ok() && ok()) {
       TITAN_LOG_INFO(db_options_.info_log,
@@ -349,7 +349,10 @@ void TitanTableBuilder::FinishBlobFile() {
           db_options_.info_log,
           "Titan table builder finish failed. Delete output file %" PRIu64 ".",
           blob_handle_->GetNumber());
-      status_ = blob_manager_->DeleteFile(std::move(blob_handle_));
+      // A failed index write must not publish the corresponding SST.
+      status_ = s.ok() ? status() : s;
+      blob_builder_.reset();
+      blob_manager_->DeleteFile(std::move(blob_handle_)).PermitUncheckedError();
     }
   }
 }
@@ -367,12 +370,22 @@ Status TitanTableBuilder::status() const {
 
 Status TitanTableBuilder::Finish() {
   if (recovery_cache_) return base_builder_->Finish();
-  FinishBlobFile();
-  // `FinishBlobFile()` may transform its state from `kBuffered` to
-  // `kUnbuffered`, in this case, the relative blob handles will be updated, so
-  // `base_builder_->Finish()` have to be after `FinishBlobFile()`
-  base_builder_->Finish();
-  status_ = blob_manager_->BatchFinishFiles(cf_id_, finished_blobs_);
+  if (ok()) FinishBlobFile();
+  if (!ok()) {
+    auto error = status();
+    Abandon();
+    return error;
+  }
+  // Finishing dictionary training can still append entries to the SST.
+  status_ = base_builder_->Finish();
+  if (!status_.ok()) {
+    DiscardUnregisteredFiles();
+  } else if (!finished_blobs_.empty()) {
+    // Once registration starts, even a failed sync can leave a durable
+    // manifest entry. Never delete those files on the error path.
+    auto outputs = std::move(finished_blobs_);
+    status_ = blob_manager_->BatchFinishFiles(cf_id_, outputs);
+  }
   if (!status_.ok()) {
     TITAN_LOG_ERROR(db_options_.info_log,
                     "Titan table builder failed on finish: %s",
@@ -388,6 +401,7 @@ Status TitanTableBuilder::Finish() {
 }
 
 void TitanTableBuilder::Abandon() {
+  status_ = status();
   base_builder_->Abandon();
   if (blob_builder_) {
     TITAN_LOG_INFO(db_options_.info_log,
@@ -395,8 +409,19 @@ void TitanTableBuilder::Abandon() {
                    ".",
                    blob_handle_->GetNumber());
     blob_builder_->Abandon();
-    status_ = blob_manager_->DeleteFile(std::move(blob_handle_));
+    blob_builder_.reset();
+    auto s = blob_manager_->DeleteFile(std::move(blob_handle_));
+    if (status_.ok()) status_ = s;
   }
+  DiscardUnregisteredFiles();
+}
+
+void TitanTableBuilder::DiscardUnregisteredFiles() {
+  for (auto& file : finished_blobs_) {
+    auto s = blob_manager_->DeleteFile(std::move(file.second));
+    if (status_.ok()) status_ = s;
+  }
+  finished_blobs_.clear();
 }
 
 uint64_t TitanTableBuilder::NumEntries() const {

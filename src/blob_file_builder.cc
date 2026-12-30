@@ -2,7 +2,9 @@
 
 #include "blob_raw_size.h"
 #include "table/block_based/block_based_table_reader.h"
+#include "table/block_based/block_builder.h"
 #include "table/meta_blocks.h"
+#include "test_util/sync_point.h"
 #include "util/crc32c.h"
 
 namespace rocksdb {
@@ -86,14 +88,16 @@ void BlobFileBuilder::Add(const BlobRecord& record,
     sample_records_.emplace_back(record_str);
     sample_str_len_ += record_str.size();
     cached_contexts_.emplace_back(std::move(ctx));
-    if (cf_options_.blob_file_compression_options.zstd_max_train_bytes > 0 &&
-        sample_str_len_ >=
-            cf_options_.blob_file_compression_options.zstd_max_train_bytes) {
+    if (RawSizeIndexFull() ||
+        (cf_options_.blob_file_compression_options.zstd_max_train_bytes > 0 &&
+         sample_str_len_ >=
+             cf_options_.blob_file_compression_options.zstd_max_train_bytes)) {
       EnterUnbuffered(out_ctx);
     }
   } else {
     encoder_.EncodeRecord(record);
-    WriteEncoderData(&ctx->new_blob_index.blob_handle);
+    WriteEncoderData(*ctx);
+    if (!ok()) return;
     out_ctx->emplace_back(std::move(ctx));
   }
 
@@ -151,7 +155,8 @@ void BlobFileBuilder::FlushSampleRecords(OutContexts* out_ctx) {
     }
     const std::unique_ptr<BlobRecordContext>& ctx = cached_contexts_[ctx_idx];
     encoder_.EncodeSlice(record_str);
-    WriteEncoderData(&ctx->new_blob_index.blob_handle);
+    WriteEncoderData(*ctx);
+    if (!ok()) return;
     out_ctx->emplace_back(std::move(cached_contexts_[ctx_idx]));
   }
   for (; ctx_idx < cached_contexts_.size(); ctx_idx++) {
@@ -165,7 +170,15 @@ void BlobFileBuilder::FlushSampleRecords(OutContexts* out_ctx) {
   cached_contexts_.clear();
 }
 
-void BlobFileBuilder::WriteEncoderData(BlobHandle* handle) {
+bool BlobFileBuilder::RawSizeIndexFull() const {
+  if (!cf_options_.enable_blob_raw_size) return false;
+  size_t limit = kMaxRawSizeBytes / kRawSizeEntryBytes;
+  TEST_SYNC_POINT_CALLBACK("BlobFileBuilder::IndexLimit", &limit);
+  return num_entries_ + sample_records_.size() >= limit;
+}
+
+void BlobFileBuilder::WriteEncoderData(BlobRecordContext& ctx) {
+  auto* handle = &ctx.new_blob_index.blob_handle;
   handle->offset = file_->GetFileSize();
   handle->size = encoder_.GetEncodedSize();
   live_data_size_ += handle->size;
@@ -176,6 +189,10 @@ void BlobFileBuilder::WriteEncoderData(BlobHandle* handle) {
     num_entries_++;
     if (ok()) {
       FillBlockWithPad();
+      if (ok() && cf_options_.enable_blob_raw_size && ctx.raw_value_size) {
+        PutFixed64(&raw_sizes_, handle->offset);
+        PutFixed32(&raw_sizes_, *ctx.raw_value_size);
+      }
     }
   }
 }
@@ -200,15 +217,6 @@ void BlobFileBuilder::WriteRawBlock(const Slice& block, BlockHandle* handle) {
   }
 }
 
-void BlobFileBuilder::WriteCompressionDictBlock(
-    MetaIndexBuilder* meta_index_builder) {
-  BlockHandle handle;
-  WriteRawBlock(compression_dict_->GetRawDict(), &handle);
-  if (ok()) {
-    meta_index_builder->Add(kCompressionDictBlockName, handle);
-  }
-}
-
 Status BlobFileBuilder::Finish(OutContexts* out_ctx) {
   if (!ok()) return status();
 
@@ -216,15 +224,28 @@ Status BlobFileBuilder::Finish(OutContexts* out_ctx) {
     EnterUnbuffered(out_ctx);
   }
 
+  if (!ok()) return status();
   BlobFileFooter footer;
-  // if has compression dictionary, encode it into meta blocks
-  if (cf_options_.blob_file_compression_options.max_dict_bytes > 0) {
-    assert(blob_file_version_ >= BlobFileHeader::kVersion2);
-    BlockHandle meta_index_handle;
-    MetaIndexBuilder meta_index_builder;
-    WriteCompressionDictBlock(&meta_index_builder);
-    WriteRawBlock(meta_index_builder.Finish(), &meta_index_handle);
-    footer.meta_index_handle = meta_index_handle;
+  if (compression_dict_ || !raw_sizes_.empty()) {
+    // Old GC iterators subtract just the meta index and optional dictionary
+    // from the file length. Keep the index inline so the record end is
+    // unchanged.
+    BlockBuilder meta(1);
+    if (!raw_sizes_.empty()) {
+      meta.Add(kRawSizeKey, EncodeBlobRawSizeBlock(std::move(raw_sizes_)));
+    }
+    if (compression_dict_) {
+      BlockHandle dict;
+      WriteRawBlock(compression_dict_->GetRawDict(), &dict);
+      if (!ok()) return status();
+      std::string handle;
+      dict.EncodeTo(&handle);
+      meta.Add(kCompressionDictBlockName, handle);
+    }
+    TEST_SYNC_POINT_CALLBACK("BlobFileBuilder::WriteMeta", &status_);
+    if (!ok()) return status();
+    WriteRawBlock(meta.Finish(), &footer.meta_index_handle);
+    if (!ok()) return status();
   }
 
   std::string buffer;

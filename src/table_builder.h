@@ -4,6 +4,7 @@
 #include "blob_file_manager.h"
 #include "blob_file_set.h"
 #include "blob_raw_size.h"
+#include "options/cf_options.h"
 #include "rocksdb/types.h"
 #include "table/table_builder.h"
 #include "titan/options.h"
@@ -21,16 +22,21 @@ class TitanTableBuilder : public TableBuilder {
                     std::shared_ptr<BlobFileManager> blob_manager,
                     std::shared_ptr<BlobStorage> blob_storage,
                     TitanStats* stats, int merge_level,
-                    Env::IOPriority backfill_priority, bool recover_sizes)
+                    Env::IOPriority backfill_priority, bool recover_sizes,
+                    std::shared_ptr<Cache> raw_size_cache = nullptr)
       : cf_id_(options.column_family_id),
         db_options_(db_options),
         cf_options_(cf_options),
         base_builder_(std::move(base_builder)),
         blob_manager_(blob_manager),
         blob_storage_(std::move(blob_storage)),
+        sizes_(std::move(raw_size_cache)),
         stats_(stats),
         backfill_priority_(backfill_priority),
         backfill_range_(options.titan_backfill_range),
+        // RocksDB's output validator hashes the original BlobIndex bytes.
+        relocate_repair_(!options.moptions.paranoid_file_checks &&
+                         cf_options.blob_run_mode == TitanBlobRunMode::kNormal),
         target_level_(options.level_at_creation),
         merge_level_(merge_level) {
     if (options.reason == TableFileCreationReason::kRecovery) {
@@ -42,18 +48,12 @@ class TitanTableBuilder : public TableBuilder {
     const bool flush = options.reason == TableFileCreationReason::kFlush;
     if (recover_sizes && (recovery_cache_ || flush)) {
       raw_size_source_ = RawSizeSource::kRecovery;
-    } else if (flush) {
-      raw_size_source_ = RawSizeSource::kGCCache;
     } else if (backfill_range_) {
       raw_size_source_ = RawSizeSource::kCompaction;
     }
   }
 
   void Add(const Slice& key, const Slice& value) override;
-  void AddWithTitanBlobRawSize(const Slice& key, const Slice& value,
-                               uint64_t raw_size) override {
-    AddImpl(key, value, ToBlobRawSize(raw_size));
-  }
 
   Status status() const override;
 
@@ -65,15 +65,17 @@ class TitanTableBuilder : public TableBuilder {
 
   uint64_t FileSize() const override;
 
-  // Tell RocksDB where to start prefetching, past the raw size block.
   uint64_t GetTailSize() const override {
-    return cf_options_.enable_blob_raw_size ? base_builder_->GetTailSize()
-                                            : TableBuilder::GetTailSize();
+    return recovery_cache_ ? base_builder_->GetTailSize()
+                           : TableBuilder::GetTailSize();
   }
 
   // During WAL replay preserve the plain SST builder's metadata and sizing.
   bool IsEmpty() const override {
-    return recovery_cache_ ? base_builder_->IsEmpty() : TableBuilder::IsEmpty();
+    // A rotation can fail on the first entry. BuildTable skips Finish()
+    // for an empty output, so it would otherwise miss the write error.
+    return ok() && (recovery_cache_ ? base_builder_->IsEmpty()
+                                    : TableBuilder::IsEmpty());
   }
   uint64_t EstimatedFileSize() const override {
     return recovery_cache_ ? base_builder_->EstimatedFileSize() : FileSize();
@@ -114,19 +116,19 @@ class TitanTableBuilder : public TableBuilder {
   bool ShouldMerge(const std::shared_ptr<BlobFileMeta>& file);
 
   void FinishBlobFile();
+  void DiscardUnregisteredFiles();
 
   void UpdateInternalOpStats();
 
   Status GetBlobRecord(const BlobIndex& index, BlobRecord* record,
                        OwnedSlice* buffer);
 
-  void AddImpl(const Slice& key, const Slice& value,
-               std::optional<uint32_t> raw_size);
   void AddBase(const Slice& key, const ParsedInternalKey& parsedKey,
-               const Slice& value, std::optional<uint32_t> raw_size);
-
+               const Slice& value);
   std::optional<uint32_t> ResolveRawSize(const Slice& user_key,
-                                         const Slice& value);
+                                         const BlobIndex& index,
+                                         BlobRecord* record,
+                                         OwnedSlice* buffer);
   void AddWithRawSize(const Slice& key, const Slice& value,
                       std::optional<uint32_t> raw_size);
 
@@ -150,11 +152,13 @@ class TitanTableBuilder : public TableBuilder {
   std::unique_ptr<BlobFilePrefetcher> backfill_prefetcher_;
   std::unordered_map<uint64_t, std::unique_ptr<BlobFilePrefetcher>>
       input_file_prefetchers_;
+  BlobRawSizeLookup sizes_;
   TitanStats* stats_;
   const Env::IOPriority backfill_priority_;
-  enum class RawSizeSource { kNone, kGCCache, kRecovery, kCompaction };
+  enum class RawSizeSource { kNone, kRecovery, kCompaction };
   RawSizeSource raw_size_source_ = RawSizeSource::kNone;
   const std::shared_ptr<const TitanBlobBackfillRange> backfill_range_;
+  const bool relocate_repair_;
 
   // target level in LSM-Tree for generated SSTs and blob files
   int target_level_;

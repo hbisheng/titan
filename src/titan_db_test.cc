@@ -5,6 +5,7 @@
 #include "blob_file_iterator.h"
 #include "blob_file_reader.h"
 #include "blob_file_size_collector.h"
+#include "blob_raw_size.h"
 #include "db/db_impl/db_impl.h"
 #include "db_impl.h"
 #include "db_iter.h"
@@ -12,7 +13,6 @@
 #include "monitoring/statistics_impl.h"
 #include "options/cf_options.h"
 #include "port/port.h"
-#include "raw_size_iterator.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/rate_limiter.h"
 #include "rocksdb/utilities/debug.h"
@@ -2245,9 +2245,45 @@ TEST_F(TitanDBTest, OnlineChangeBlobFileDiscardableRatio) {
   ASSERT_LT(blob_file->second.lock()->GetDiscardableRatio(), 0.4);
 }
 
+// Capture exactly the (address, size) pairs delivered to an application
+// collector. The production SST contains no raw size table.
+class CaptureSizes : public TablePropertiesCollector {
+ public:
+  Status AddUserKey(const Slice&, const Slice&, EntryType, SequenceNumber,
+                    uint64_t) override {
+    return Status::OK();
+  }
+  Status AddUserKeyWithTitanBlobRawSize(const Slice&, const Slice& value,
+                                        EntryType, SequenceNumber, uint64_t,
+                                        uint64_t size) override {
+    PutLengthPrefixedSlice(&entries_, value);
+    PutFixed64(&entries_, size);
+    return Status::OK();
+  }
+  Status Finish(UserCollectedProperties* props) override {
+    (*props)["test.sizes"] = entries_;
+    return Status::OK();
+  }
+  const char* Name() const override { return "CaptureSizes"; }
+  UserCollectedProperties GetReadableProperties() const override { return {}; }
+
+ private:
+  std::string entries_;
+};
+
+class CaptureSizesFactory : public TablePropertiesCollectorFactory {
+ public:
+  TablePropertiesCollector* CreateTablePropertiesCollector(Context) override {
+    return new CaptureSizes;
+  }
+  const char* Name() const override { return "CaptureSizesFactory"; }
+};
+
 class RawSizeTest : public TitanDBTest {
  public:
   RawSizeTest() {
+    options_.table_properties_collector_factories.push_back(
+        std::make_shared<CaptureSizesFactory>());
     options_.enable_blob_raw_size = true;
     options_.level_merge = false;
     options_.range_merge = false;
@@ -2340,52 +2376,27 @@ class RawSizeTest : public TitanDBTest {
   }
   // Compare each hint with the blob at that exact address. Sorting lengths
   // alone would miss a swap, including between two versions of the same key.
-  void CheckBlobSizes(TableReader* reader) {
-    auto storage = GetBlobStorage().lock();
-    ASSERT_NE(nullptr, storage);
-    ReadOptions ro;
-    ro.fill_cache = false;
-    auto* input = reader->NewIterator(ro, nullptr, nullptr, false,
-                                      TableReaderCaller::kUncategorized);
-    std::unique_ptr<InternalIterator> iter(
-        NewRawSizeIterator(input, *reader, Env::IO_TOTAL));
-    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
-      if (ExtractValueType(iter->key()) != kTypeTitanBlobIndex) continue;
+  void ReadSizes(const UserCollectedProperties& props,
+                 std::vector<uint64_t>* sizes, bool verify_addresses) {
+    auto it = props.find("test.sizes");
+    ASSERT_NE(it, props.end());
+    Slice data = it->second;
+    while (!data.empty()) {
+      Slice encoded;
+      ASSERT_TRUE(GetLengthPrefixedSlice(&data, &encoded));
+      uint64_t size;
+      ASSERT_TRUE(GetFixed64(&data, &size));
+      sizes->push_back(size);
+      if (!verify_addresses) continue;
       BlobIndex index;
-      Slice encoded = iter->value();
       ASSERT_OK(index.DecodeFrom(&encoded));
       BlobRecord record;
       PinnableSlice value;
-      ASSERT_OK(storage->Get(ro, index, &record, &value));
-      ASSERT_EQ(value.size(), iter->GetTitanBlobRawSize())
+      auto storage = GetBlobStorage().lock();
+      ASSERT_NE(nullptr, storage);
+      ASSERT_OK(storage->Get(ReadOptions(), index, &record, &value));
+      ASSERT_EQ(value.size(), size)
           << index.file_number << " offset " << index.blob_handle.offset;
-    }
-    ASSERT_OK(iter->status());
-  }
-  void ReadSizes(const std::string& path, std::vector<uint64_t>* sizes,
-                 bool verify_addresses) {
-    std::unique_ptr<RandomAccessFileReader> file;
-    ASSERT_OK(RandomAccessFileReader::Create(env_->GetFileSystem(), path,
-                                             FileOptions(), &file, nullptr));
-    uint64_t size;
-    ASSERT_OK(env_->GetFileSize(path, &size));
-    ImmutableOptions opts(options_, options_);
-    EnvOptions env;
-    TableReaderOptions ro(opts, options_.prefix_extractor, env,
-                          opts.internal_comparator, false);
-    std::unique_ptr<TableReader> reader;
-    ASSERT_OK(options_.table_factory->NewTableReader(ro, std::move(file), size,
-                                                     &reader));
-    if (verify_addresses) CheckBlobSizes(reader.get());
-    if (!reader->HasTitanBlobRawSizes()) return;
-    BlockContents block;
-    ASSERT_OK(reader->ReadTitanBlobRawSizes(ReadOptions(), &block));
-    auto entries = DecodeBlobRawSizeBlock(
-        block.data, reader->GetTableProperties()->num_entries);
-    ASSERT_FALSE(entries.empty());
-    for (size_t i = 0; i < entries.size(); i += kRawSizeEntryBytes) {
-      sizes->push_back(
-          DecodeFixed32(entries.data() + i + 2 * sizeof(uint64_t)));
     }
   }
   std::vector<uint64_t> Sizes(bool verify_addresses = false,
@@ -2395,7 +2406,8 @@ class RawSizeTest : public TitanDBTest {
     std::vector<uint64_t> sizes;
     for (const auto& table : tables) {
       if (skip.count(table.first)) continue;
-      ReadSizes(table.first, &sizes, verify_addresses);
+      ReadSizes(table.second->user_collected_properties, &sizes,
+                verify_addresses);
     }
     std::sort(sizes.begin(), sizes.end());
     return sizes;
@@ -2479,6 +2491,93 @@ class RawSizeTest : public TitanDBTest {
   SyncPoint* const sync_ = SyncPoint::GetInstance();
   std::atomic<uint64_t> reads_{0};
 };
+
+TEST_F(RawSizeTest, CorruptMetaIsLocalToOneBuilder) {
+  OpenAndSeed();
+  std::atomic<unsigned> loads{0};
+  std::string damaged;
+  sync_->SetCallBack("BlobRawSizeLookup::ReadMeta", [&](void* arg) {
+    ++loads;
+    auto* data = static_cast<Slice*>(arg);
+    damaged = data->ToString();
+    damaged.back() ^= 1;
+    *data = Slice(damaged);
+  });
+  CompactAll();
+  ASSERT_EQ(3, loads);
+  ASSERT_TRUE(Sizes().empty());
+  ASSERT_EQ(0, reads_);
+  VerifyLive();
+  sync_->ClearCallBack("BlobRawSizeLookup::ReadMeta");
+  CompactAll();
+  CheckSingleOutput();
+  ASSERT_EQ(0, reads_);
+}
+
+TEST_F(RawSizeTest, LegacyRepairWithOutputValidation) {
+  OpenLegacySSTs(/*bottommost=*/true);
+  options_.paranoid_file_checks = true;
+  Reopen();
+  ASSERT_OK(Repair());
+  ASSERT_EQ(96, reads_);
+  CheckSingleOutput();
+  // The validator requires byte-identical BlobIndexes, so this repair
+  // updates the range index without moving the values.
+  ASSERT_OK(Repair());
+  ASSERT_EQ(192, reads_);
+}
+
+TEST_F(RawSizeTest, FailedRepairDoesNotPublishPartialOutput) {
+  options_.blob_file_target_size = 1;
+  OpenLegacySSTs(/*bottommost=*/true);
+  std::atomic<unsigned> attempts{0};
+  sync_->SetCallBack("BlobFileBuilder::WriteMeta", [&](void* result) {
+    if (++attempts == 2)
+      *static_cast<Status*>(result) = Status::IOError("meta write");
+  });
+  auto s = Repair();
+  sync_->ClearCallBack("BlobFileBuilder::WriteMeta");
+  ASSERT_TRUE(s.IsIOError()) << s.ToString();
+  ASSERT_EQ(2, attempts);
+  Reopen();
+  VerifyLive();
+  ASSERT_TRUE(Sizes().empty());
+  ASSERT_OK(Repair());
+  CheckSingleOutput();
+}
+
+TEST_F(RawSizeTest, FailedGCIndexAfterRotation) {
+  OpenAndSeed();
+  std::atomic<unsigned> attempts{0};
+  sync_->SetCallBack("BlobFileBuilder::IndexLimit",
+                     [](void* arg) { *static_cast<size_t*>(arg) = 16; });
+  sync_->SetCallBack("BlobFileBuilder::WriteMeta", [&](void* result) {
+    if (++attempts == 2)
+      *static_cast<Status*>(result) = Status::IOError("meta write");
+  });
+  auto s = db_impl_->TEST_StartGC(db_->DefaultColumnFamily()->GetID());
+  sync_->ClearCallBack("BlobFileBuilder::WriteMeta");
+  sync_->ClearCallBack("BlobFileBuilder::IndexLimit");
+  ASSERT_TRUE(s.IsIOError()) << s.ToString();
+  ASSERT_EQ(2, attempts);
+  VerifyLive();
+  Reopen();
+  CheckSingleOutput();
+}
+
+TEST_F(RawSizeTest, FirstIndexWriteFailureIsVisible) {
+  options_.blob_file_target_size = 1;
+  Open();
+  sync_->SetCallBack("BlobFileBuilder::WriteMeta", [](void* result) {
+    *static_cast<Status*>(result) = Status::IOError("meta write");
+  });
+  ASSERT_OK(db_->Put(WriteOptions(), GenKey(0), Value(0)));
+  auto s = db_->Flush(FlushOptions());
+  sync_->ClearCallBack("BlobFileBuilder::WriteMeta");
+  ASSERT_TRUE(s.IsIOError()) << s.ToString();
+  Reopen();
+  VerifyValue(GenKey(0), Value(0));
+}
 
 TEST_F(RawSizeTest, ManualBackfill) {
   options_.enable_blob_raw_size_backfill = false;
@@ -2610,8 +2709,7 @@ TEST_F(RawSizeTest, ReadBlockOnlyForRetainedBlobs) {
   CheckSingleOutput();
 
   std::atomic<unsigned> loads{0};
-  sync_->SetCallBack("BlockBasedTable::ReadTitanBlobRawSizes",
-                     [&](void*) { ++loads; });
+  sync_->SetCallBack("BlobRawSizeLookup::ReadIndex", [&](void*) { ++loads; });
   Reopen();  // Includes GC initialization.
   TablePropertiesCollection tables;
   ASSERT_OK(db_->GetPropertiesOfAllTables(&tables));
@@ -2619,7 +2717,9 @@ TEST_F(RawSizeTest, ReadBlockOnlyForRetainedBlobs) {
   VerifyLive();
   ASSERT_EQ(0, loads);
   CompactAll();
-  ASSERT_EQ(1, loads);  // All 96 entries share the same block.
+  ASSERT_EQ(3, loads);  // Three flushes, three files.
+  CompactAll();
+  ASSERT_EQ(3, loads);  // A new builder reuses the shared encoded entries.
   ASSERT_EQ(0, reads_);
 
   for (int i = 0; i < 96; ++i) {
@@ -2627,8 +2727,8 @@ TEST_F(RawSizeTest, ReadBlockOnlyForRetainedBlobs) {
   }
   Flush();
   CompactAll();
-  ASSERT_EQ(1, loads);  // No BlobIndex survived this compaction.
-  sync_->ClearCallBack("BlockBasedTable::ReadTitanBlobRawSizes");
+  ASSERT_EQ(3, loads);  // No BlobIndex survived this compaction.
+  sync_->ClearCallBack("BlobRawSizeLookup::ReadIndex");
 }
 
 TEST_F(RawSizeTest, LevelMergeAndFallbackKeepSizes) {
@@ -2660,7 +2760,7 @@ TEST_F(RawSizeTest, LegacyBackfillAndDowngrade) {
   reads_ = 0;
   ASSERT_OK(Repair());
   ASSERT_EQ(0, reads_);
-  // Disabling the feature drops the optional block on rewrite.
+  // An SST rewrite with sizes disabled leaves the blob file index intact.
   options_.enable_blob_raw_size = false;
   Reopen();
   ASSERT_OK(db_->SetOptions({{"enable_blob_raw_size_backfill", "false"}}));
@@ -2673,60 +2773,29 @@ TEST_F(RawSizeTest, LegacyBackfillAndDowngrade) {
   Reopen();
   ASSERT_OK(Repair());
   CheckSingleOutput();
-  ASSERT_EQ(96, reads_);
+  ASSERT_EQ(0, reads_);
 }
 
-TEST(BlobRawSizeCacheTest, FlushDuringGCJob) {
-  BlobRawSizeCache cache;
-  std::string a, b;
-  BlobIndex{7, {10, 100}}.EncodeTo(&a);
-  BlobIndex{8, {20, 200}}.EncodeTo(&b);
-  BlobRawSizeCache::Batch job{{7, {{10, 1000}}}, {8, {{20, 2000}}}};
-  cache.BeginJob(job);
-  // The first memtable flushes while GC is still writing the second.
-  cache.OnFlushCompleted(10);
-  ASSERT_EQ(1000, cache.Get(a));
-  ASSERT_EQ(2000, cache.Get(b));
-  cache.FinishJob(job, 11);
-  ASSERT_EQ(2000, cache.Get(b));
-  cache.OnFlushCompleted(11);
-  ASSERT_FALSE(cache.Get(a));
-  ASSERT_FALSE(cache.Get(b));
-
-  // The flush notification can arrive before the job reports its last write.
-  BlobRawSizeCache::Batch next{{8, {{20, 2000}}}};
-  cache.BeginJob(next);
-  cache.OnFlushCompleted(12);
-  cache.FinishJob(next, 12);
-  ASSERT_FALSE(cache.Get(b));
+TEST(BlobRawSizeTest, Codec) {
+  std::string entries;
+  for (int i = 0; i < 4096; i++) {
+    PutFixed64(&entries, 16 + i * 100);
+    PutFixed32(&entries, i);
+  }
+  auto block = EncodeBlobRawSizeBlock(entries);
+  for (int i : {3, 0, 1, 2}) {
+    ASSERT_EQ(entries.substr(i * kRawSizePageBytes, kRawSizePageBytes),
+              DecodeBlobRawSizePage(block, 16 + 1024 * i * 100));
+  }
+  ASSERT_TRUE(
+      DecodeBlobRawSizePage(Slice(block.data(), block.size() - 1), UINT64_MAX)
+          .empty());
+  block.front()++;
+  ASSERT_TRUE(DecodeBlobRawSizePage(block, 16).empty());
+  ASSERT_TRUE(DecodeBlobRawSizePage("", 16).empty());
 }
 
-TEST(BlobRawSizeCacheTest, EvictOldestFinishedFile) {
-  using Batch = BlobRawSizeCache::Batch;
-  Batch old{{9, {{10, 1000}, {110, 2000}}}}, recent{{7, {{10, 3000}}}};
-  Batch active{{8, {{10, 4000}}}};
-  BlobRawSizeCache cache(3 * sizeof(BlobRawSizeCache::Entry));
-  std::string a, b, c;
-  BlobIndex{9, {10, 100}}.EncodeTo(&a);
-  BlobIndex{7, {10, 100}}.EncodeTo(&b);
-  BlobIndex{8, {10, 100}}.EncodeTo(&c);
-
-  cache.BeginJob(old);
-  cache.BeginJob(recent);
-  ASSERT_EQ(0, cache.FinishJob(recent, 20));
-  cache.BeginJob(active);
-  // An older job finishes late. Evict by sequence, not file or finish order.
-  ASSERT_EQ(2, cache.FinishJob(old, 10));
-  ASSERT_FALSE(cache.Get(a));
-  ASSERT_EQ(3000, cache.Get(b));
-  ASSERT_EQ(4000, cache.Get(c));
-  cache.OnFlushCompleted(20);
-  ASSERT_FALSE(cache.Get(b));
-  ASSERT_EQ(0, cache.FinishJob(active, 21));
-  ASSERT_EQ(4000, cache.Get(c));
-}
-
-TEST_F(RawSizeTest, GCCacheAndWALRecovery) {
+TEST_F(RawSizeTest, GCIndexAndWALRecovery) {
   EnableReadLimiter();
   options_.enable_blob_raw_size_backfill = false;
   OpenAndSeed();
@@ -2741,7 +2810,7 @@ TEST_F(RawSizeTest, GCCacheAndWALRecovery) {
   options_.enable_blob_raw_size_backfill = true;
   Reopen();  // GC memtable is recovered from an unchanged legacy WAL.
   const auto recovered = BackfillReads();
-  ASSERT_GT(recovered, 0);
+  ASSERT_EQ(0, recovered);
   ASSERT_EQ(0, BackfillReadFailures());
   VerifyLive();
   ASSERT_OK(CompactFiles());
@@ -2759,14 +2828,14 @@ TEST_F(RawSizeTest, WALRecoveryBackfillsOnlyBlobIndexes) {
   TablePropertiesCollection before;
   ASSERT_OK(db_->GetPropertiesOfAllTables(&before));
   Reopen();  // WAL replay flushes before the Titan manifest opens.
-  ASSERT_EQ(96, BackfillReads());
+  ASSERT_EQ(0, BackfillReads());
   // Only the recovered addresses are live after GC.
   ASSERT_EQ(96, Sizes(/*verify_addresses=*/true, before).size());
   VerifyValue("inline", Value(0));
   ASSERT_OK(db_->Delete(WriteOptions(), "inline"));
   VerifyLive();
   CompactAll();
-  ASSERT_EQ(96, BackfillReads());
+  ASSERT_EQ(0, BackfillReads());
   CheckSingleOutput();
 }
 
@@ -2777,13 +2846,13 @@ TEST_F(RawSizeTest, RecoveryWithBackfillOff) {
   const auto known = Sizes();
   options_.avoid_flush_during_recovery = false;
   Reopen();
-  ASSERT_EQ(known, Sizes());
+  ASSERT_EQ(known.size() + 96, Sizes().size());
   ASSERT_EQ(0, BackfillReads());
   VerifyLive();
   ASSERT_OK(db_->SetOptions({{"enable_blob_raw_size_backfill", "true"}}));
   ASSERT_OK(Repair());
   CheckSingleOutput();
-  ASSERT_GT(BackfillReads(), 0);
+  ASSERT_EQ(0, BackfillReads());
 }
 
 TEST_F(RawSizeTest, DropBeforeBuilder) { CheckStorageLifetime(true); }
@@ -2909,8 +2978,11 @@ TEST_F(RawSizeTest, UnknownLiveEntryIsRetried) {
                             Status::IOError("injected read error"),
                             Status::Corruption("injected corrupt blob")}) {
     SCOPED_TRACE(error.ToString());
+    options_.enable_blob_raw_size = false;
+    Reopen();
     Seed();
     GC();
+    options_.enable_blob_raw_size = true;
     // Exercise failures both during WAL replay and in the startup flush.
     options_.avoid_flush_during_recovery = error.IsIOError();
     const auto reads_before = BackfillReads();
@@ -2940,7 +3012,8 @@ TEST_F(RawSizeTest, UnknownLiveEntryIsRetried) {
 
 TEST_F(RawSizeTest, PlainSSTHasNoRawSizeWork) {
   std::atomic<unsigned> adapters{0};
-  sync_->SetCallBack("RawSizeIterator::Created", [&](void*) { ++adapters; });
+  sync_->SetCallBack("BlobRawSizeLookup::ReadIndex",
+                     [&](void*) { ++adapters; });
   options_.min_blob_size = 65536;
   OpenAndSeed();
   CompactAll();

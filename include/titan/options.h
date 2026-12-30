@@ -74,9 +74,9 @@ struct ImmutableTitanCFOptions;
 struct MutableTitanCFOptions;
 
 struct TitanCFOptions : public ColumnFamilyOptions {
-  // Persist raw blob sizes in SSTs. Backfill may read existing blobs.
+  // Index raw sizes in new blob files and use them when building SSTs.
   bool enable_blob_raw_size = false;
-  // Allow extra blob reads during bounded manual repair and startup recovery.
+  // Allow manual repair to move legacy blobs and recovery to read them.
   // Only effective when enable_blob_raw_size is true.
   bool enable_blob_raw_size_backfill = true;
 

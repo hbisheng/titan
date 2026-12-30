@@ -34,7 +34,7 @@ namespace titandb {
 // 2. After the blob records we store a bunch of meta blocks, and a
 // meta index block with block handles pointed to the meta blocks. The
 // meta block and the meta index block are formatted the same as the
-// BlockBasedTable.
+// BlockBasedTable. The optional raw size index is an inline meta index value.
 class BlobFileBuilder {
  public:
   // States of the builder.
@@ -104,6 +104,7 @@ class BlobFileBuilder {
 
   // Number of calls to Add() so far.
   uint64_t NumEntries();
+  bool RawSizeIndexFull() const;
   // Number of sample records
   uint64_t NumSampleEntries() { return sample_records_.size(); }
 
@@ -122,15 +123,15 @@ class BlobFileBuilder {
   void EnterUnbuffered(OutContexts* out_ctx);
   void WriteHeader();
   void WriteRawBlock(const Slice& block, BlockHandle* handle);
-  void WriteCompressionDictBlock(MetaIndexBuilder* meta_index_builder);
   void FlushSampleRecords(OutContexts* out_ctx);
-  void WriteEncoderData(BlobHandle* handle);
+  void WriteEncoderData(BlobRecordContext& ctx);
   void FillBlockWithPad();
 
   TitanCFOptions cf_options_;
   WritableFileWriter* file_;
   const uint32_t blob_file_version_;
 
+  std::string raw_sizes_;
   Status status_;
   BlobEncoder encoder_;
 

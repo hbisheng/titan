@@ -1287,9 +1287,6 @@ void TitanDBImpl::OnFlushCompleted(const FlushJobInfo& flush_job_info) {
       assert(false);
       return;
     }
-    if (const auto& cache = blob_storage->raw_size_cache()) {
-      cache->OnFlushCompleted(flush_job_info.largest_seqno);
-    }
     for (const auto& file_diff : blob_file_size_diff) {
       uint64_t file_number = file_diff.first;
       int64_t delta = file_diff.second;

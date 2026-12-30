@@ -56,12 +56,9 @@ enum TickerType : uint32_t {
   TITAN_GC_TRIGGER_NEXT,
 
   // Auxiliary reads to recover missing raw lengths while building an SST.
-  // Sizes found in the meta block or GC cache skip the blob read.
+  // Sizes found in the blob file index skip the blob read.
   TITAN_BLOB_RAW_SIZE_BACKFILL_READS,
   TITAN_BLOB_RAW_SIZE_BACKFILL_READ_FAILURES,
-
-  // Raw size entries evicted under memory pressure before flush.
-  TITAN_BLOB_RAW_SIZE_CACHE_EVICTIONS,
   TITAN_TICKER_ENUM_MAX,
 };
 
@@ -100,8 +97,6 @@ const std::vector<std::pair<TickerType, std::string>> TitanTickersNameMap = {
      "titandb.blob.raw.size.backfill.reads"},
     {TITAN_BLOB_RAW_SIZE_BACKFILL_READ_FAILURES,
      "titandb.blob.raw.size.backfill.read.failures"},
-    {TITAN_BLOB_RAW_SIZE_CACHE_EVICTIONS,
-     "titandb.blob.raw.size.cache.evictions"},
 };
 
 enum HistogramType : uint32_t {

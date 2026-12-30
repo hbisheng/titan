@@ -128,10 +128,6 @@ BlobGCJob::~BlobGCJob() {
 }
 
 Status BlobGCJob::Prepare() {
-  auto storage =
-      blob_file_set_->GetBlobStorage(blob_gc_->column_family_handle()->GetID())
-          .lock();
-  if (storage) raw_size_cache_ = storage->raw_size_cache();
   SavePrevIOBytes(&prev_bytes_read_, &prev_bytes_written_);
   return Status::OK();
 }
@@ -168,8 +164,6 @@ Status BlobGCJob::DoRunGC() {
   // is_blob_index flag to GetImpl.
   std::unique_ptr<BlobFileHandle> blob_file_handle;
   std::unique_ptr<BlobFileBuilder> blob_file_builder;
-
-  uint64_t file_size = 0;
 
   std::string last_key;
   bool last_key_is_fresh = false;
@@ -226,10 +220,8 @@ Status BlobGCJob::DoRunGC() {
     }
 
     // Rewrite entry to new blob file
-    if ((!blob_file_handle && !blob_file_builder) ||
-        file_size >= blob_gc_->titan_cf_options().blob_file_target_size) {
-      if (file_size >= blob_gc_->titan_cf_options().blob_file_target_size) {
-        assert(blob_file_builder);
+    if (!blob_file_builder || blob_file_builder->RawSizeIndexFull()) {
+      if (blob_file_builder) {
         assert(blob_file_handle);
         assert(blob_file_builder->status().ok());
         blob_file_builders_.emplace_back(std::make_pair(
@@ -246,7 +238,6 @@ Status BlobGCJob::DoRunGC() {
       blob_file_builder = std::unique_ptr<BlobFileBuilder>(
           new BlobFileBuilder(db_options_, blob_gc_->titan_cf_options(),
                               blob_file_handle->GetFile()));
-      file_size = 0;
     }
     assert(blob_file_handle);
     assert(blob_file_builder);
@@ -270,6 +261,8 @@ Status BlobGCJob::DoRunGC() {
     BlobFileBuilder::OutContexts contexts;
     blob_file_builder->Add(blob_record, std::move(ctx), &contexts);
 
+    s = blob_file_builder->status();
+    if (!s.ok()) break;
     BatchWriteNewIndices(contexts, &s);
 
     if (!s.ok()) {
@@ -277,19 +270,20 @@ Status BlobGCJob::DoRunGC() {
     }
   }
 
-  if (gc_iter->status().ok() && s.ok()) {
-    if (blob_file_builder && blob_file_handle) {
-      assert(blob_file_builder->status().ok());
-      blob_file_builders_.emplace_back(std::make_pair(
-          std::move(blob_file_handle), std::move(blob_file_builder)));
-    } else {
-      assert(!blob_file_builder);
-      assert(!blob_file_handle);
-    }
-  } else if (!gc_iter->status().ok()) {
-    return gc_iter->status();
+  if (s.ok()) s = gc_iter->status();
+  if (blob_file_handle) {
+    blob_file_builders_.emplace_back(std::move(blob_file_handle),
+                                     std::move(blob_file_builder));
   }
-
+  if (!s.ok()) {
+    // No output has reached the manifest when Run fails.
+    for (auto& output : blob_file_builders_) {
+      output.second.reset();
+      blob_file_manager_->DeleteFile(std::move(output.first))
+          .PermitUncheckedError();
+    }
+    blob_file_builders_.clear();
+  }
   return s;
 }
 
@@ -308,12 +302,6 @@ void BlobGCJob::BatchWriteNewIndices(BlobFileBuilder::OutContexts& contexts,
     *s = ParseInternalKey(ctx->key, &ikey, false /*log_err_key*/);
     if (!s->ok()) {
       return;
-    }
-    if (raw_size_cache_ && ctx->raw_value_size) {
-      auto& entries = raw_size_batch_[blob_index.file_number];
-      const auto offset = blob_index.blob_handle.offset;
-      assert(entries.empty() || entries.back().offset < offset);
-      entries.push_back({offset, *ctx->raw_value_size});
     }
     blob_index.EncodeTo(&index_entry);
     // Store WriteBatch for rewriting new Key-Index pairs to LSM
@@ -435,6 +423,7 @@ Status BlobGCJob::InstallOutputBlobFiles() {
   for (auto& builder : blob_file_builders_) {
     BlobFileBuilder::OutContexts contexts;
     s = builder.second->Finish(&contexts);
+    if (!s.ok()) break;
     BatchWriteNewIndices(contexts, &s);
     if (!s.ok()) {
       break;
@@ -469,7 +458,10 @@ Status BlobGCJob::InstallOutputBlobFiles() {
   } else {
     std::vector<std::unique_ptr<BlobFileHandle>> handles;
     std::string to_delete_files;
+    // Earlier outputs may have moved into files before a later write failed.
+    for (auto& file : files) handles.emplace_back(std::move(file.second));
     for (auto& builder : blob_file_builders_) {
+      if (!builder.first) continue;
       if (!to_delete_files.empty()) {
         to_delete_files.append(" ");
       }
@@ -506,9 +498,6 @@ Status BlobGCJob::RewriteValidKeyToLSM() {
 
   std::unordered_map<uint64_t, uint64_t>
       dropped;  // blob_file_number -> dropped_size
-  // Flush can see a new index before WriteWithCallback returns.
-  if (!raw_size_batch_.empty()) raw_size_cache_->BeginJob(raw_size_batch_);
-  SequenceNumber last_write = 0;
   for (auto& write_batch : rewrite_batches_) {
     if (blob_gc_->GetColumnFamilyData()->IsDropped()) {
       s = Status::Aborted("Column family drop");
@@ -518,13 +507,10 @@ Status BlobGCJob::RewriteValidKeyToLSM() {
       s = Status::ShutdownInProgress();
       break;
     }
-    const auto& new_blob_index = write_batch.second.new_blob_index();
     s = db_impl->WriteWithCallback(wo, &write_batch.first, &write_batch.second);
+    const auto& new_blob_index = write_batch.second.new_blob_index();
     if (s.ok()) {
       if (new_blob_index.blob_handle.size > 0) {
-        if (raw_size_cache_) {
-          last_write = WriteBatchInternal::Sequence(&write_batch.first);
-        }
         // Rewritten as blob record.
         // count written bytes for new blob index.
         metrics_.gc_bytes_written += write_batch.first.GetDataSize();
@@ -549,14 +535,6 @@ Status BlobGCJob::RewriteValidKeyToLSM() {
     }
     // count read bytes in write callback
     metrics_.gc_bytes_read += write_batch.second.read_bytes();
-  }
-  // Even a partially failed job can have indexes waiting for flush.
-  if (!raw_size_batch_.empty()) {
-    auto evicted = raw_size_cache_->FinishJob(raw_size_batch_, last_write);
-    if (evicted) {
-      RecordTick(statistics(stats_), TITAN_BLOB_RAW_SIZE_CACHE_EVICTIONS,
-                 evicted);
-    }
   }
   if (s.IsBusy()) {
     s = Status::OK();
